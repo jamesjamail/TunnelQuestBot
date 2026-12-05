@@ -320,7 +320,7 @@ describe('marketplaceDigestBuilder', () => {
 		);
 		const json = embed.toJSON();
 
-		expect(json.title).toBe('WTS Auction Watch');
+		expect(json.title).toBe("Auction Watch (you're buying)");
 		expect(json.author?.name).toBe(KNOWN_ITEM);
 		expect(json.fields?.[0]?.name).toBe('No Price Criteria');
 		expect(json.fields?.[1]?.name).toBe('Project 1999 Green Server');
@@ -341,17 +341,58 @@ describe('marketplaceDigestBuilder', () => {
 		);
 	});
 
-	it("says what the viewer is doing, under the caller's heading", () => {
+	it("says what the viewer is doing in the title, and uses the caller's heading", () => {
 		const embed = marketplaceDigestBuilder(
 			mine,
 			[makeCounterpart(1)],
 			'New traders matching your watch',
 		);
 
+		expect(embed.toJSON().title).toBe("Auction Watch (you're buying)");
 		expect(marketplaceText(embed)).toContain(
-			"🤝 New traders matching your watch (you're buying)",
+			'🤝 New traders matching your watch',
 		);
 	});
+
+	it.each([
+		[
+			WatchType.WTS,
+			KNOWN_ITEM,
+			4500,
+			"You'll be alerted to anyone selling this for 4.5k or less.",
+		],
+		[
+			WatchType.WTB,
+			KNOWN_ITEM,
+			4500,
+			"You'll be alerted to anyone buying this for 4.5k or more.",
+		],
+		[
+			WatchType.WTS,
+			KNOWN_ITEM,
+			null,
+			"You'll be alerted to anyone selling this.",
+		],
+		[
+			WatchType.WTB,
+			UNKNOWN_ITEM,
+			4500,
+			"You'll be alerted to anyone buying this. Due to unreliable price parsing",
+		],
+	])(
+		'never prints a raw watch type anywhere on the card (%s, %s, price %s)',
+		(watchType, itemName, priceRequirement, priceText) => {
+			const embed = marketplaceDigestBuilder(
+				makeWatchWithUser({ watchType, itemName, priceRequirement }),
+				[makeCounterpart(1, { priceRequirement: 500 })],
+				'x',
+			);
+			const json = embed.toJSON();
+
+			expect(json.fields?.[0]?.value).toContain(priceText);
+			expect(JSON.stringify(json)).not.toMatch(/WTB|WTS/);
+		},
+	);
 
 	it('calls the owner of a WTB watch the seller and never prints a raw watch type', () => {
 		const text = marketplaceText(
@@ -386,8 +427,17 @@ describe('marketplaceDigestBuilder', () => {
 		);
 
 		expect(text).toContain('buying, offering up to 500');
-		expect(text).toContain("(you're selling)");
 		expect(text).not.toMatch(/WTB|WTS/);
+	});
+
+	it("titles a WTB watch's card with the owner as the seller", () => {
+		const embed = marketplaceDigestBuilder(
+			makeWatchWithUser({ watchType: WatchType.WTB }),
+			[makeCounterpart(1)],
+			'x',
+		);
+
+		expect(embed.toJSON().title).toBe("Auction Watch (you're selling)");
 	});
 
 	it('says so when the counterpart set no price', () => {

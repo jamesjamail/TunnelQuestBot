@@ -367,6 +367,24 @@ function marketplaceFields(rows: string[], heading: string): APIEmbedField[] {
 	return fields;
 }
 
+// 	The watch card's price line in buying/selling terms rather than WTS/WTB,
+// 	since it shares a card with the marketplace section - see tradeRoleOf.
+function marketplacePriceText(watch: Watch): string {
+	const wanted = watch.watchType === WatchType.WTS ? 'selling' : 'buying';
+	const base = `You'll be alerted to anyone ${wanted} this`;
+	if (!watch.priceRequirement) {
+		return `${base}.`;
+	}
+	// 	existence of wikiUrl is effectively the same as isKnownItem()
+	if (!getWikiUrlFromItem(watch.itemName)) {
+		return `${base}. Due to unreliable price parsing for custom items, your price requirement will not be considered when filtering auctions.`;
+	}
+	const price = formatPriceNumberToReadableString(watch.priceRequirement);
+	return watch.watchType === WatchType.WTS
+		? `${base} for ${price} or less.`
+		: `${base} for ${price} or more.`;
+}
+
 // 	The watch card with its marketplace section added, so a watch is always one
 // 	card. An ended or unlisted watch has no section - the footer alone states
 // 	that. The counterparts passed in are already filtered for what `watch`'s
@@ -376,14 +394,22 @@ export function marketplaceDigestBuilder(
 	counterparts: MarketplaceCounterpart[],
 	heading: string,
 ) {
-	const embed = watchCommandResponseBuilder(watch).setFooter({
-		text: marketplaceDigestFooter(watch),
-	});
+	// 	the price criteria is always the watch card's first field
+	const embed = watchCommandResponseBuilder(watch)
+		.setTitle(`Auction Watch (you're ${tradeRoleOf(watch).role})`)
+		.spliceFields(0, 1, {
+			name: watch.priceRequirement
+				? `Price Criteria: ${formatPriceNumberToReadableString(watch.priceRequirement)}`
+				: 'No Price Criteria',
+			value: marketplacePriceText(watch),
+			inline: false,
+		})
+		.setFooter({ text: marketplaceDigestFooter(watch) });
 	if (!watch.active || !watch.isPublicallyTradeable) {
 		return embed;
 	}
 
-	const fieldHeading = `🤝 ${heading} (you're ${tradeRoleOf(watch).role})`;
+	const fieldHeading = `🤝 ${heading}`;
 	if (counterparts.length === 0) {
 		return embed.addFields({
 			name: fieldHeading,
