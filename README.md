@@ -77,7 +77,7 @@ npm run compose -- up --build
 ```
 
 That bakes the latest release tag into the image as `<tag>-dev` (for example
-`1.4.0-dev`). A checkout with no release tags gets `dev`. Plain
+`1.5.0-dev`). A checkout with no release tags gets `dev`. Plain
 `docker compose build` cannot see git tags, so it leaves the version as `dev`.
 
 Set `LOG_SOURCE_PATH` and the `SERVERS_*_LOG_FILE` names in `.env` first, or set
@@ -138,6 +138,14 @@ docker compose logs -f p99-green-logger p99-blue-logger p99-red-logger tunnelque
 The credential files, JSONL logs, and health state are kept out of the bot
 image. The collectors run without capabilities, with read-only root
 filesystems, and use a named volume shared read-only with the bot.
+
+The bot reads `/p99-logger/<server>/health.json` for Discord presence. When
+the enabled collectors are connected it shows `Watching: Green, Blue`. If one
+enabled server drops it shows `Watching: Blue (Green offline)`. If no enabled
+server is healthy enough to watch, presence is `Offline` and the error log
+channel is notified once. Quiet auction logs are normal and are not treated as
+an outage. Presence never includes character, account, pause, zone, or host
+details.
 
 ### Log retention
 
@@ -337,7 +345,7 @@ stack with fake credentials. Smoke testing applies migrations, runs the real
 fake-log writer once, checks all three log files, and validates runtime assets
 without logging in to Discord or P99.
 
-Publishing a GitHub Release whose tag is semver (`v1.4.0` or `v1.4.0-rc.1`)
+Publishing a GitHub Release whose tag is semver (`v1.5.0` or `v1.5.0-rc.1`)
 runs the same checks, builds the image with that version, smoke-tests the
 digest, then tags `dev/tunnelquestbot:<version>` and
 `dev/tunnelquestbot:<commit>`. It does not move `:latest`. A failed candidate

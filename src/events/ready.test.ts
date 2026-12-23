@@ -8,6 +8,11 @@ vi.mock('../lib/parser', () => ({
 vi.mock('../lib/helpers/errors', () => ({
 	gracefullyHandleError: vi.fn(async () => undefined),
 }));
+vi.mock('../lib/health/presenceMonitor', () => ({
+	startPresenceMonitor: vi.fn(),
+	setPresenceRuntimeReady: vi.fn(),
+	pollPresenceMonitor: vi.fn(async () => undefined),
+}));
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { Client } from 'discord.js';
@@ -15,6 +20,11 @@ import ready, { initializeRuntime } from './ready';
 import { initializePrisma } from '../prisma/init';
 import { startLoggingAllServers } from '../lib/parser';
 import { gracefullyHandleError } from '../lib/helpers/errors';
+import {
+	setPresenceRuntimeReady,
+	startPresenceMonitor,
+	pollPresenceMonitor,
+} from '../lib/health/presenceMonitor';
 
 describe('ready event', () => {
 	beforeEach(() => {
@@ -32,6 +42,10 @@ describe('ready event', () => {
 		expect(console.log).toHaveBeenCalled();
 		expect(initializePrisma).toHaveBeenCalled();
 		expect(startLoggingAllServers).toHaveBeenCalled();
+		expect(startPresenceMonitor).toHaveBeenCalledWith(client);
+		expect(pollPresenceMonitor).toHaveBeenCalled();
+		expect(setPresenceRuntimeReady).toHaveBeenCalledWith(false);
+		expect(setPresenceRuntimeReady).toHaveBeenCalledWith(true);
 	});
 
 	it('retries transient startup failures before succeeding', async () => {

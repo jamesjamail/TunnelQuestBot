@@ -30,6 +30,10 @@ export function resetChannelCache() {
 export const client = {
 	isReady: vi.fn(() => true),
 	login: vi.fn(async () => 'token'),
+	user: {
+		tag: 'TunnelQuestBot#0001',
+		setPresence: vi.fn(async () => undefined),
+	},
 	users: {
 		send: vi.fn(async () => ({})),
 		fetch: vi.fn(async () => ({ username: 'testuser' })),

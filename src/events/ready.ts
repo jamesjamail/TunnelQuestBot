@@ -4,6 +4,11 @@ import { color } from '../functions';
 import { startLoggingAllServers } from '../lib/parser';
 import { initializePrisma } from '../prisma/init';
 import { gracefullyHandleError } from '../lib/helpers/errors';
+import {
+	pollPresenceMonitor,
+	setPresenceRuntimeReady,
+	startPresenceMonitor,
+} from '../lib/health/presenceMonitor';
 
 const MAX_STARTUP_BACKOFF_MS = 30_000;
 
@@ -55,7 +60,12 @@ const event: BotEvent = {
 				)}`,
 			),
 		);
+		setPresenceRuntimeReady(false);
+		startPresenceMonitor(client);
+		await pollPresenceMonitor();
 		await initializeRuntime();
+		setPresenceRuntimeReady(true);
+		await pollPresenceMonitor();
 	},
 };
 
