@@ -1,6 +1,6 @@
 import { MessageFlags, SlashCommandBuilder } from 'discord.js';
 import type { SlashCommand } from '../../../types';
-import { tunnelQuestVersion } from '../../devVersion';
+import { versionReply } from '../../devVersion';
 import { gracefullyHandleError } from '../../helpers/errors';
 
 const command: SlashCommand = {
@@ -9,11 +9,11 @@ const command: SlashCommand = {
 		.setDescription('display version information'),
 	execute: async (interaction) => {
 		try {
-			const version = tunnelQuestVersion(
-				process.env.TUNNELQUESTBOT_VERSION,
-			);
 			return await interaction.reply({
-				content: `TunnelQuestBot version: ${version}`,
+				content: versionReply(
+					process.env.TUNNELQUESTBOT_VERSION,
+					process.env.TUNNELQUESTBOT_BUILD_DATE,
+				),
 				flags: MessageFlags.Ephemeral,
 			});
 		} catch (error) {
