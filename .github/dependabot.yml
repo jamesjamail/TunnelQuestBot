@@ -15,6 +15,15 @@ updates:
       #	major when the adapter does.
       - dependency-name: better-sqlite3
         update-types: ['version-update:semver-major']
+      #	Prisma 8 is a different ORM: `prisma generate` and `migrate deploy`
+      #	are gone, and SQLite support is Early Access. Stay on 7 until we
+      #	migrate on purpose.
+      - dependency-name: prisma
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@prisma/client'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@prisma/adapter-better-sqlite3'
+        update-types: ['version-update:semver-major']
     groups:
       #	One PR per ecosystem rather than one per package. CI runs the full suite
       #	on each, so a dozen separate PRs is a dozen redundant runs.
