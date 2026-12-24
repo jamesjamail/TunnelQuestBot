@@ -29,17 +29,30 @@ describe('collector health', () => {
 		expect(problem({ timestamp: NOW + 0.9 })).toBeUndefined();
 	});
 
-	it('names each way a collector can be unhealthy', () => {
-		expect(problem({ state: 'disconnected' })).toContain('not connected');
-		expect(problem({ timestamp: NOW - 61 })).toContain('stopped reporting');
-		expect(problem({ last_received_seconds: 60 })).toContain(
-			'not receiving',
-		);
-		expect(collectorHealthProblem(undefined, NOW)).toContain('missing');
+	it('names problems that an ordinary reconnect also causes', () => {
+		for (const [overrides, description] of [
+			[{ state: 'disconnected' }, 'not connected'],
+			[{ timestamp: NOW - 61 }, 'stopped reporting'],
+			[{ last_received_seconds: 60 }, 'not receiving'],
+			[{ last_received_seconds: null }, 'not receiving'],
+		] as const) {
+			expect(problem(overrides)).toEqual({
+				description: expect.stringContaining(description),
+				mayBeReconnecting: true,
+			});
+		}
 	});
 
-	it('does not reveal why a collector paused', () => {
-		expect(problem({ paused: 'death' })).toBe('logger is paused');
+	it('names problems that will not clear on their own', () => {
+		expect(collectorHealthProblem(undefined, NOW)).toEqual({
+			description: 'logger health is missing or unreadable',
+			mayBeReconnecting: false,
+		});
+		//	the pause reason itself must not be revealed
+		expect(problem({ paused: 'death' })).toEqual({
+			description: 'logger is paused',
+			mayBeReconnecting: false,
+		});
 	});
 
 	it('applies only to servers whose log is in the collector volume', () => {

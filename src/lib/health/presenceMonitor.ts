@@ -14,6 +14,7 @@ import {
 	SYSTEM_COMPONENTS,
 	withTimeout,
 	type HealthComponent,
+	type HealthProblem,
 	type HealthProblems,
 } from './probes';
 
@@ -21,6 +22,9 @@ import {
 //	publish only when the coarse text changes, and wait out brief reconnects.
 export const PRESENCE_POLL_MS = 15_000;
 export const PRESENCE_DEBOUNCE_MS = 45_000;
+//	A dropped collector waits 30 seconds, then may take 45 to log in and 60 each
+//	to enter the world and zone.
+export const RECONNECT_DEBOUNCE_MS = 195_000;
 //	A collector may take up to 165 seconds to log in after a deploy.
 export const STARTUP_GRACE_MS = 180_000;
 //	Longer than a probe: giving up on a send that later lands would ping twice.
@@ -30,6 +34,7 @@ export type PresenceMonitorOptions = {
 	now?: () => number;
 	pollMs?: number;
 	debounceMs?: number;
+	reconnectDebounceMs?: number;
 	startupGraceMs?: number;
 	probeTimeoutMs?: number;
 	healthRoot?: string;
@@ -42,9 +47,11 @@ export type PresenceMonitorOptions = {
 type ComponentState = {
 	seenHealthy: boolean;
 	down: boolean;
-	problem?: string;
+	problem?: HealthProblem;
 	//	when the probes started disagreeing with `down`
 	changedSince?: number;
+	//	when a problem that is more than a possible reconnect began
+	lastingSince?: number;
 };
 
 type Monitor = {
@@ -115,6 +122,8 @@ function updateComponents(
 	nowMs: number,
 ): void {
 	const debounceMs = active.options.debounceMs ?? PRESENCE_DEBOUNCE_MS;
+	const reconnectMs =
+		active.options.reconnectDebounceMs ?? RECONNECT_DEBOUNCE_MS;
 	const graceMs = active.options.startupGraceMs ?? STARTUP_GRACE_MS;
 	const graceElapsed = nowMs - active.startedAt >= graceMs;
 
@@ -130,13 +139,21 @@ function updateComponents(
 		if (failing) state.problem = problem;
 		else state.seenHealthy = true;
 
+		if (failing && !problem.mayBeReconnecting) state.lastingSince ??= nowMs;
+		else state.lastingSince = undefined;
+
 		if (failing === state.down) {
 			state.changedSince = undefined;
 			continue;
 		}
 
 		state.changedSince ??= nowMs;
-		const settled = nowMs - state.changedSince >= debounceMs;
+		const heldFor = (since: number | undefined, durationMs: number) =>
+			since !== undefined && nowMs - since >= durationMs;
+		const settled = failing
+			? heldFor(state.lastingSince, debounceMs) ||
+				heldFor(state.changedSince, reconnectMs)
+			: heldFor(state.changedSince, debounceMs);
 		//	still starting up is not an outage until the grace period is over
 		const mayChange = !failing || state.seenHealthy || graceElapsed;
 		if (settled && mayChange) {
@@ -182,8 +199,8 @@ async function postNotices(
 	const newOutages: HealthProblems = new Map();
 	const recovered: HealthComponent[] = [];
 	for (const [component, state] of active.components) {
-		if (state.down && !active.alerted.has(component)) {
-			newOutages.set(component, state.problem ?? 'unknown problem');
+		if (state.down && state.problem && !active.alerted.has(component)) {
+			newOutages.set(component, state.problem);
 		} else if (!state.down && active.alerted.has(component)) {
 			recovered.push(component);
 		}

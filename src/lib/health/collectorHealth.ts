@@ -66,14 +66,29 @@ function isFiniteNumber(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value);
 }
 
+export type CollectorProblem = {
+	description: string;
+	//	Also true of a collector that is only logging back in. It writes nothing
+	//	while waiting to retry, so a stale file belongs here too.
+	mayBeReconnecting: boolean;
+};
+
+function lasting(description: string): CollectorProblem {
+	return { description, mayBeReconnecting: false };
+}
+
+function reconnecting(description: string): CollectorProblem {
+	return { description, mayBeReconnecting: true };
+}
+
 //	Undefined when healthy. The collector's own pause reason is deliberately
 //	left out because these descriptions are posted to Discord.
 export function collectorHealthProblem(
 	health: unknown,
 	nowSeconds: number,
-): string | undefined {
+): CollectorProblem | undefined {
 	if (health === null || typeof health !== 'object') {
-		return 'logger health is missing or unreadable';
+		return lasting('logger health is missing or unreadable');
 	}
 
 	const record = health as {
@@ -84,10 +99,10 @@ export function collectorHealthProblem(
 	};
 
 	if (record.paused !== undefined && record.paused !== null) {
-		return 'logger is paused';
+		return lasting('logger is paused');
 	}
 	if (!isFiniteNumber(record.timestamp)) {
-		return 'logger health is missing or unreadable';
+		return lasting('logger health is missing or unreadable');
 	}
 
 	const ageSeconds = nowSeconds - record.timestamp;
@@ -95,10 +110,10 @@ export function collectorHealthProblem(
 		ageSeconds < -CLOCK_SKEW_SECONDS ||
 		ageSeconds > HEALTH_FRESHNESS_SECONDS
 	) {
-		return 'logger stopped reporting its health';
+		return reconnecting('logger stopped reporting its health');
 	}
 	if (record.state !== 'connected') {
-		return 'logger is not connected to the game server';
+		return reconnecting('logger is not connected to the game server');
 	}
 	if (
 		!isFiniteNumber(record.last_received_seconds) ||
@@ -106,7 +121,7 @@ export function collectorHealthProblem(
 		record.last_received_seconds + Math.max(0, ageSeconds) >=
 			HEALTH_FRESHNESS_SECONDS
 	) {
-		return 'logger is not receiving game traffic';
+		return reconnecting('logger is not receiving game traffic');
 	}
 	return undefined;
 }

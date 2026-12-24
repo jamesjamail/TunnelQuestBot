@@ -52,6 +52,7 @@ describe('presence monitor', () => {
 	let root: string;
 	let nowMs: number;
 	let collectors: Record<ServerName, boolean>;
+	let greenHealth: Record<string, unknown>;
 	const setPresence = vi.fn();
 	const errorChannel = makeTextChannelStub('errors');
 	const send = errorChannel.send as unknown as ReturnType<typeof vi.fn>;
@@ -82,6 +83,7 @@ describe('presence monitor', () => {
 					state: collectors[server] ? 'connected' : 'disconnected',
 					timestamp: nowMs / 1000,
 					last_received_seconds: 2,
+					...(server === 'GREEN' ? greenHealth : {}),
 				}),
 			);
 		}
@@ -115,6 +117,7 @@ describe('presence monitor', () => {
 		root = mkdtempSync(join(tmpdir(), 'tqb-presence-'));
 		nowMs = 1_700_000_000_000;
 		collectors = { GREEN: true, BLUE: true };
+		greenHealth = {};
 		process.env.FAKE_LOGS = 'false';
 		for (const server of ['GREEN', 'BLUE'] as const) {
 			mkdirSync(join(root, server.toLowerCase()));
@@ -161,8 +164,9 @@ describe('presence monitor', () => {
 		start();
 		await poll();
 		collectors.GREEN = false;
-		await pollFor(45);
+		await pollFor(195);
 		expect(presence()).toBe(BOTH);
+		expect(send).not.toHaveBeenCalled();
 
 		await pollFor(120);
 		expect(presence()).toBe(GREEN_DOWN);
@@ -191,9 +195,9 @@ describe('presence monitor', () => {
 		start();
 		await poll();
 		collectors.GREEN = false;
-		await pollFor(60);
+		await pollFor(210);
 		collectors.BLUE = false;
-		await pollFor(60);
+		await pollFor(210);
 
 		expect(presence()).toBe('Offline');
 		expect(notices()).toHaveLength(2);
@@ -233,7 +237,7 @@ describe('presence monitor', () => {
 		await poll();
 		send.mockRejectedValueOnce(new Error('discord down'));
 		collectors.GREEN = false;
-		await pollFor(60);
+		await pollFor(210);
 		expect(send).toHaveBeenCalledTimes(1);
 
 		await pollFor(60);
@@ -244,13 +248,55 @@ describe('presence monitor', () => {
 		start();
 		await poll();
 		collectors.GREEN = false;
-		for (let index = 0; index < 5; index += 1) {
+		for (let index = 0; index < 15; index += 1) {
 			collectors.BLUE = !collectors.BLUE;
 			await pollFor(15);
 		}
 
 		expect(presence()).toBe(GREEN_DOWN);
 		expect(notices()).toHaveLength(1);
+	});
+
+	it('does not alert on a dropped session that logs back in', async () => {
+		start();
+		await poll();
+		const droppedAt = nowMs / 1000;
+		//	written once at the drop, then left alone while waiting and logging in
+		greenHealth = { state: 'disconnected', timestamp: droppedAt };
+		await pollFor(30);
+		greenHealth = { state: 'connecting', timestamp: droppedAt + 30 };
+		await pollFor(150);
+		greenHealth = { last_received_seconds: null };
+		await pollFor(15);
+		greenHealth = {};
+		await pollFor(300);
+
+		expect(setPresence).toHaveBeenCalledTimes(1);
+		expect(presence()).toBe(BOTH);
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('alerts on a paused collector without waiting for a reconnect', async () => {
+		start();
+		await poll();
+		greenHealth = { state: 'stopped', paused: 'death' };
+		await pollFor(60);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()[0].content).toContain('logger is paused');
+		expect(notices()[0].content).not.toContain('death');
+	});
+
+	it('gives a lasting problem found mid-reconnect its own debounce', async () => {
+		start();
+		await poll();
+		collectors.GREEN = false;
+		await pollFor(90);
+		mockClient.channels.cache.delete('GREEN-classic');
+		await pollFor(45);
+		expect(presence()).toBe(BOTH);
+
+		await pollFor(15);
+		expect(presence()).toBe(GREEN_DOWN);
 	});
 
 	it('does not call a slow collector login an outage', async () => {
