@@ -8,6 +8,7 @@ import {
 	collectorHealthProblem,
 	readCollectorHealthFile,
 	usesCollectorHealth,
+	type CollectorProblem,
 } from './collectorHealth';
 import {
 	logReaderProblem,
@@ -21,9 +22,14 @@ export const SYSTEM_COMPONENTS = ['STARTUP', 'REDIS', 'DATABASE'] as const;
 export type SystemComponent = (typeof SYSTEM_COMPONENTS)[number];
 export type HealthComponent = Server | SystemComponent;
 
-//	Component to a public description of what is wrong with it. Descriptions are
-//	posted to Discord, so they never carry paths, ids, or raw error text.
-export type HealthProblems = Map<HealthComponent, string>;
+//	Descriptions are posted to Discord, so they never carry paths, ids, or raw
+//	error text.
+export type HealthProblem = {
+	description: string;
+	//	nothing is wrong beyond what an ordinary collector reconnect looks like
+	mayBeReconnecting: boolean;
+};
+export type HealthProblems = Map<HealthComponent, HealthProblem>;
 
 export async function withTimeout<T>(
 	work: Promise<T>,
@@ -61,7 +67,7 @@ function collectorProblem(
 	server: Server,
 	healthRoot: string,
 	nowMs: number,
-): string | undefined {
+): CollectorProblem | undefined {
 	const parsed = config();
 	const usesCollector = usesCollectorHealth({
 		fakeLogs: parsed.FAKE_LOGS,
@@ -117,6 +123,8 @@ export async function collectHealthProblems(options: {
 	const { client, servers, healthRoot, nowMs } = options;
 	const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
 	const problems: HealthProblems = new Map();
+	const report = (component: HealthComponent, description: string) =>
+		problems.set(component, { description, mayBeReconnecting: false });
 
 	const [redisResponds, databaseResponds] = await Promise.all([
 		responds(() => redis.ping(), timeoutMs),
@@ -128,24 +136,35 @@ export async function collectHealthProblems(options: {
 	]);
 
 	if (!options.runtimeReady) {
-		problems.set('STARTUP', 'startup has not finished');
+		report('STARTUP', 'startup has not finished');
 	}
 	if (!redisResponds) {
-		problems.set('REDIS', 'not responding');
+		report('REDIS', 'not responding');
 	}
 	if (!databaseResponds) {
-		problems.set('DATABASE', 'not responding');
+		report('DATABASE', 'not responding');
 	} else if (watchRefreshIsStale(nowMs)) {
-		problems.set('DATABASE', 'watches are not being refreshed');
+		report('DATABASE', 'watches are not being refreshed');
 	}
 
 	for (const server of servers) {
-		const found = [
-			collectorProblem(server, healthRoot, nowMs),
+		const collector = collectorProblem(server, healthRoot, nowMs);
+		const botProblems = [
 			logReaderProblem(server, nowMs),
 			streamPostProblem(server) ?? streamChannelProblem(client, server),
 		].filter((problem) => problem !== undefined);
-		if (found.length > 0) problems.set(server, found.join('; '));
+		const descriptions = [
+			...(collector ? [collector.description] : []),
+			...botProblems,
+		];
+		if (descriptions.length > 0) {
+			problems.set(server, {
+				description: descriptions.join('; '),
+				mayBeReconnecting:
+					collector?.mayBeReconnecting === true &&
+					botProblems.length === 0,
+			});
+		}
 	}
 
 	return problems;

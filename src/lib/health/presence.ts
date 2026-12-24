@@ -44,9 +44,9 @@ export function outageAlert(
 	problems: HealthProblems,
 	presenceText: string,
 ): MessageCreateOptions {
-	const lines = [...problems].map(([component, problem]) => {
+	const lines = [...problems].map(([component, { description }]) => {
 		const state = SYSTEM_LABELS[component] ? 'problem' : 'is offline';
-		return `- ${componentLabel(component)} ${state}: ${problem}`;
+		return `- ${componentLabel(component)} ${state}: ${description}`;
 	});
 	return {
 		content: [

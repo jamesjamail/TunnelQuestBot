@@ -151,8 +151,9 @@ Discord presence shows what the bot can actually watch, such as
 - Redis, the database, and the watch refresh, any of which makes the whole bot
   `Offline`
 
-A change must last 45 seconds before it counts, and servers get three minutes
-to connect after a restart. Quiet auction logs are not an outage. Each outage
+A change must last 45 seconds before it counts. A disconnected collector gets
+195 seconds, enough to wait, log back in, and enter the zone, and servers get
+three minutes to connect after a bot restart. Quiet auction logs are not an outage. Each outage
 pings `@everyone` once in the error log channel and names the failed piece;
 recovery is posted without a ping. The bot needs the Mention Everyone
 permission in that channel. The bot cannot report its own crash or a Discord

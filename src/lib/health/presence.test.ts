@@ -40,7 +40,12 @@ describe('presence text', () => {
 describe('health notices', () => {
 	it('mentions everyone for outages only', () => {
 		const alert = outageAlert(
-			new Map([['REDIS', 'not responding']]),
+			new Map([
+				[
+					'REDIS',
+					{ description: 'not responding', mayBeReconnecting: false },
+				],
+			]),
 			'Offline',
 		);
 		expect(alert).toEqual({
