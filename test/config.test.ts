@@ -323,15 +323,22 @@ describe('startup migration invariants', () => {
 		expect(build).toMatch(/github\.event_name == 'release'/);
 		expect(build).not.toMatch(/github\.event_name == 'push'/);
 		expect(container).toMatch(/TUNNELQUESTBOT_VERSION/);
+		expect(container).toMatch(/TUNNELQUESTBOT_BUILD_DATE/);
+		expect(container).toMatch(/date -u \+%Y-%m-%dT%H:%M:%SZ/);
 		expect(container).not.toMatch(/IMAGE_NAME:latest/);
 		expect(dockerfile).toMatch(/ARG TUNNELQUESTBOT_VERSION=dev/);
 		expect(dockerfile).toMatch(/ENV TUNNELQUESTBOT_VERSION=/);
+		expect(dockerfile).toMatch(/ARG TUNNELQUESTBOT_BUILD_DATE=/);
+		expect(dockerfile).toMatch(/ENV TUNNELQUESTBOT_BUILD_DATE=/);
 		expect(promote).toMatch(/workflow_dispatch/);
 		expect(promote).toMatch(/release-version\.sh/);
 		expect(promote).toMatch(/:latest/);
 		expect(promote).not.toMatch(/dev\/tunnelquestbot:latest/);
 		expect(readRepoFile('docker-compose.yml')).toMatch(
 			/TUNNELQUESTBOT_VERSION: \$\{TUNNELQUESTBOT_VERSION:-dev\}/,
+		);
+		expect(readRepoFile('docker-compose.yml')).toMatch(
+			/TUNNELQUESTBOT_BUILD_DATE: \$\{TUNNELQUESTBOT_BUILD_DATE:-\}/,
 		);
 	});
 

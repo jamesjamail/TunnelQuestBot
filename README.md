@@ -77,8 +77,9 @@ npm run compose -- up --build
 ```
 
 That bakes the latest release tag into the image as `<tag>-dev` (for example
-`1.5.0-dev`). A checkout with no release tags gets `dev`. Plain
-`docker compose build` cannot see git tags, so it leaves the version as `dev`.
+`1.5.0-dev`) and stamps the UTC build time. A checkout with no release tags gets
+`dev`. Plain `docker compose build` cannot see git tags, so it leaves the
+version as `dev` and leaves the build date empty.
 
 Set `LOG_SOURCE_PATH` and the `SERVERS_*_LOG_FILE` names in `.env` first, or set
 `FAKE_LOGS=true` to run the container stack without a game client.
@@ -229,9 +230,11 @@ Lines prefixed with `[entrypoint]` come from the startup sequence:
   explains what it found.
 
 To confirm the running version, use the bot's `/version` command. A release
-image reports its tag. `npm run dev` and `npm run compose` report the latest
-release tag with `-dev` appended, or `dev` when this checkout has no release
-tags. `package.json` is not that version.
+image reports its tag and the UTC time that image was built. `npm run compose`
+reports the latest release tag with `-dev` appended and the local image build
+time. `npm run dev` reports that same `-dev` version with no build date, because
+it is not running an image. A checkout with no release tags gets `dev`.
+`package.json` is not that version.
 
 ## Testing
 

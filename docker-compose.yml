@@ -165,8 +165,10 @@ services:
         dockerfile: Dockerfile
         args:
           # Set by `npm run compose`. Plain compose builds stay `dev` because
-          # .git is excluded from the build context.
+          # .git is excluded from the build context, and they leave the build
+          # date empty.
           TUNNELQUESTBOT_VERSION: ${TUNNELQUESTBOT_VERSION:-dev}
+          TUNNELQUESTBOT_BUILD_DATE: ${TUNNELQUESTBOT_BUILD_DATE:-}
       container_name: tunnelquestbot
       logging: *default-logging
       depends_on:
