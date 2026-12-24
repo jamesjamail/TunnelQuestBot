@@ -7,6 +7,7 @@ export function makeTextChannelStub(id = 'chan') {
 		id,
 		type: ChannelType.GuildText,
 		isTextBased: () => true,
+		permissionsFor: vi.fn(() => ({ has: () => true })),
 		send: vi.fn(async () => ({ startThread: vi.fn(async () => thread) })),
 	};
 }

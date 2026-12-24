@@ -1,0 +1,110 @@
+import { statSync } from 'fs';
+import type { Server } from '../../prisma/client';
+
+//	What the running bot has observed about itself. The parser and stream code
+//	record into this module and the health probes read from it, so it must not
+//	import either side.
+
+//	The tailer polls every five seconds, so growth that has produced no line
+//	after this long means the reader is stuck rather than slow.
+export const READER_STALL_MS = 30_000;
+//	Watches are reloaded every minute; allow two misses before complaining.
+export const WATCH_REFRESH_STALE_MS = 180_000;
+export const POST_FAILURE_LIMIT = 3;
+
+export type StreamKind = 'classic' | 'embedded';
+
+type ReaderState = {
+	path: string;
+	linesRead: number;
+	probedSize: number;
+	probedLines: number;
+	waitingSince?: number;
+};
+
+const readers = new Map<Server, ReaderState>();
+const postFailures = new Map<string, number>();
+let watchRefreshedAt: number | undefined;
+
+function fileSize(path: string): number | undefined {
+	try {
+		return statSync(path).size;
+	} catch {
+		return undefined;
+	}
+}
+
+export function registerLogReader(server: Server, path: string): void {
+	readers.set(server, {
+		path,
+		linesRead: 0,
+		probedSize: fileSize(path) ?? 0,
+		probedLines: 0,
+	});
+}
+
+export function recordLogLine(server: Server): void {
+	const reader = readers.get(server);
+	if (reader) reader.linesRead += 1;
+}
+
+//	A quiet log never grows, so it can never be reported as stalled.
+export function logReaderProblem(
+	server: Server,
+	nowMs: number,
+): string | undefined {
+	const reader = readers.get(server);
+	if (!reader) return undefined;
+
+	const size = fileSize(reader.path);
+	if (size === undefined) return 'log file is missing or unreadable';
+
+	if (reader.linesRead > reader.probedLines) {
+		reader.waitingSince = undefined;
+	} else if (size > reader.probedSize) {
+		reader.waitingSince ??= nowMs;
+	}
+	reader.probedSize = size;
+	reader.probedLines = reader.linesRead;
+
+	return reader.waitingSince !== undefined &&
+		nowMs - reader.waitingSince >= READER_STALL_MS
+		? 'log is growing but the bot is not reading it'
+		: undefined;
+}
+
+export function recordStreamPost(
+	server: Server,
+	kind: StreamKind,
+	succeeded: boolean,
+): void {
+	const key = `${server}:${kind}`;
+	postFailures.set(key, succeeded ? 0 : (postFailures.get(key) ?? 0) + 1);
+}
+
+export function streamPostProblem(server: Server): string | undefined {
+	const failing = (['classic', 'embedded'] as const).filter(
+		(kind) =>
+			(postFailures.get(`${server}:${kind}`) ?? 0) >= POST_FAILURE_LIMIT,
+	);
+	return failing.length > 0
+		? `posting to the ${failing.join(' and ')} stream channel is failing`
+		: undefined;
+}
+
+export function recordWatchRefresh(nowMs: number = Date.now()): void {
+	watchRefreshedAt = nowMs;
+}
+
+export function watchRefreshIsStale(nowMs: number): boolean {
+	return (
+		watchRefreshedAt !== undefined &&
+		nowMs - watchRefreshedAt >= WATCH_REFRESH_STALE_MS
+	);
+}
+
+export function resetHealthSignals(): void {
+	readers.clear();
+	postFailures.clear();
+	watchRefreshedAt = undefined;
+}

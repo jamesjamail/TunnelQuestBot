@@ -16,6 +16,7 @@ import { resetConfigCache } from '../../config';
 import { Server } from '../../prisma/client';
 import { streamAuctionToAllStreamChannels } from './streamAuction';
 import { gracefullyHandleError } from '../helpers/errors';
+import { resetHealthSignals, streamPostProblem } from '../health/signals';
 import {
 	embeddedAuctionStreamMessageBuilder,
 	packEmbedsForDiscord,
@@ -100,6 +101,31 @@ describe('streamAuctionToAllStreamChannels', () => {
 
 		expect(gracefullyHandleError).toHaveBeenCalled();
 		expect(getChannelSend('BLUE-embedded')).toHaveBeenCalled();
+	});
+
+	it('tells health about repeated failures and about recovery', async () => {
+		const auction = () =>
+			streamAuctionToAllStreamChannels(
+				'Soandso',
+				Server.BLUE,
+				'WTS FBSS',
+				{ buying: [], selling: [] },
+			);
+		getChannelSend('BLUE-classic')
+			.mockRejectedValueOnce(new Error('down'))
+			.mockRejectedValueOnce(new Error('down'))
+			.mockRejectedValueOnce(new Error('down'));
+
+		try {
+			for (let index = 0; index < 3; index += 1) await auction();
+			expect(streamPostProblem(Server.BLUE)).toContain('classic');
+			expect(streamPostProblem(Server.GREEN)).toBeUndefined();
+
+			await auction();
+			expect(streamPostProblem(Server.BLUE)).toBeUndefined();
+		} finally {
+			resetHealthSignals();
+		}
 	});
 
 	it('reports embedded channel failures with the embedded channel id', async () => {

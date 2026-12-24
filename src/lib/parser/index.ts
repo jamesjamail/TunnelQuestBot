@@ -9,6 +9,7 @@ import { monitorLogFile } from './monitorLogs';
 import { state } from './state';
 import { gracefullyHandleError } from '../helpers/errors';
 import { enabledServers } from '../../config';
+import { recordWatchRefresh } from '../health/signals';
 
 // 	setInterval ignores the promise an async callback returns, so a rejected
 // 	housekeeping run would surface as an unhandled rejection and end the process.
@@ -33,6 +34,7 @@ export async function startLoggingAllServers() {
 	// Initial fetch
 	const allWatchedItems = await getWatchesGroupedByServer();
 	state.watchedItems = allWatchedItems;
+	recordWatchRefresh();
 
 	// Initialize log parsing for each server
 	for (const server of enabledServers()) {
@@ -43,6 +45,7 @@ export async function startLoggingAllServers() {
 	safeInterval(async () => {
 		const updatedWatchedItems = await getWatchesGroupedByServer();
 		state.watchedItems = updatedWatchedItems;
+		recordWatchRefresh();
 	}, 60000);
 
 	// remove expired watches

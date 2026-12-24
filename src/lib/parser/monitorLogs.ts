@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import { gracefullyHandleError } from '../helpers/errors';
 import { resolveCanonicalItemName } from '../gameData/consolidatedItems';
 import { debug } from '../helpers/logger';
+import { recordLogLine, registerLogReader } from '../health/signals';
 
 export function getLogFilePath(server: Server): string {
 	let logFilePath: string | undefined;
@@ -247,8 +248,10 @@ export function monitorLogFile(server: Server) {
 		flushAtEOF: true,
 		useWatchFile: true,
 	});
+	registerLogReader(server, logFilePath);
 
 	tail.on('line', async (data) => {
+		recordLogLine(server);
 		try {
 			await handleLogLine(server, data);
 		} catch (error) {

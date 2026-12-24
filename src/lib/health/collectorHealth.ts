@@ -1,19 +1,16 @@
-import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { readFileSync } from 'fs';
+import { isAbsolute, join, relative } from 'path';
 import type { Server } from '../../prisma/client';
 
 //	Matches the collector container healthcheck: connected, health file written
 //	within 60s, and recent server traffic. Auction JSONL age is ignored because
 //	quiet tunnels are normal.
 export const HEALTH_FRESHNESS_SECONDS = 60;
+//	The collector and bot share a host clock; this only absorbs rounding.
+const CLOCK_SKEW_SECONDS = 5;
 export const DEFAULT_HEALTH_ROOT = '/p99-logger';
 
 const PUBLIC_SERVER_ORDER = ['GREEN', 'BLUE', 'RED'] as const;
-
-export type CollectorSnapshot = {
-	server: Server;
-	connected: boolean;
-};
 
 export function publicServerName(server: string): string {
 	const upper = server.toUpperCase();
@@ -51,19 +48,33 @@ export function collectorHealthPath(
 	return join(healthRoot, server.toLowerCase(), 'health.json');
 }
 
-export function shouldUseCollectorHealth(options: {
+//	Compose always mounts the collector volume, so its presence says nothing
+//	about a given server. Only a server whose log lives there has a collector.
+export function usesCollectorHealth(options: {
 	fakeLogs: boolean;
 	healthRoot: string;
+	logFilePath: string | undefined;
 }): boolean {
-	if (options.fakeLogs) return false;
-	return existsSync(options.healthRoot);
+	if (options.fakeLogs || !options.logFilePath) return false;
+	const fromRoot = relative(options.healthRoot, options.logFilePath);
+	return (
+		fromRoot !== '' && !fromRoot.startsWith('..') && !isAbsolute(fromRoot)
+	);
 }
 
-export function isCollectorHealthFresh(
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value);
+}
+
+//	Undefined when healthy. The collector's own pause reason is deliberately
+//	left out because these descriptions are posted to Discord.
+export function collectorHealthProblem(
 	health: unknown,
 	nowSeconds: number,
-): boolean {
-	if (health === null || typeof health !== 'object') return false;
+): string | undefined {
+	if (health === null || typeof health !== 'object') {
+		return 'logger health is missing or unreadable';
+	}
 
 	const record = health as {
 		state?: unknown;
@@ -72,27 +83,32 @@ export function isCollectorHealthFresh(
 		last_received_seconds?: unknown;
 	};
 
-	if (record.state !== 'connected') return false;
-	if (record.paused !== undefined && record.paused !== null) return false;
-	if (
-		typeof record.timestamp !== 'number' ||
-		!Number.isFinite(record.timestamp)
-	) {
-		return false;
+	if (record.paused !== undefined && record.paused !== null) {
+		return 'logger is paused';
+	}
+	if (!isFiniteNumber(record.timestamp)) {
+		return 'logger health is missing or unreadable';
 	}
 
 	const ageSeconds = nowSeconds - record.timestamp;
-	if (ageSeconds < 0 || ageSeconds > HEALTH_FRESHNESS_SECONDS) return false;
-
 	if (
-		typeof record.last_received_seconds !== 'number' ||
-		!Number.isFinite(record.last_received_seconds) ||
-		record.last_received_seconds < 0
+		ageSeconds < -CLOCK_SKEW_SECONDS ||
+		ageSeconds > HEALTH_FRESHNESS_SECONDS
 	) {
-		return false;
+		return 'logger stopped reporting its health';
 	}
-
-	return record.last_received_seconds + ageSeconds < HEALTH_FRESHNESS_SECONDS;
+	if (record.state !== 'connected') {
+		return 'logger is not connected to the game server';
+	}
+	if (
+		!isFiniteNumber(record.last_received_seconds) ||
+		record.last_received_seconds < 0 ||
+		record.last_received_seconds + Math.max(0, ageSeconds) >=
+			HEALTH_FRESHNESS_SECONDS
+	) {
+		return 'logger is not receiving game traffic';
+	}
+	return undefined;
 }
 
 export function readCollectorHealthFile(path: string): unknown {
@@ -101,25 +117,4 @@ export function readCollectorHealthFile(path: string): unknown {
 	} catch {
 		return undefined;
 	}
-}
-
-export function readEnabledCollectorSnapshots(options: {
-	servers: readonly Server[];
-	healthRoot: string;
-	nowSeconds: number;
-	useCollectorHealth: boolean;
-}): CollectorSnapshot[] {
-	return options.servers.map((server) => {
-		if (!options.useCollectorHealth) {
-			return { server, connected: true };
-		}
-
-		const health = readCollectorHealthFile(
-			collectorHealthPath(options.healthRoot, server),
-		);
-		return {
-			server,
-			connected: isCollectorHealthFresh(health, options.nowSeconds),
-		};
-	});
 }

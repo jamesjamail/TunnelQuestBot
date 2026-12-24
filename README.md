@@ -139,14 +139,23 @@ The credential files, JSONL logs, and health state are kept out of the bot
 image. The collectors run without capabilities, with read-only root
 filesystems, and use a named volume shared read-only with the bot.
 
-The bot reads `/p99-logger/<server>/health.json` for Discord presence. When
-the enabled collectors are connected it shows `Watching: Green, Blue`. If one
-enabled server drops it shows `Watching: Blue (Green offline)`. If no enabled
-server is healthy enough to watch, presence is `Offline` and the error log
-channel is notified once. Quiet auction logs are normal and are not treated as
-an outage. Presence never includes character, account, pause, zone, or host
-details.
+Discord presence shows what the bot can actually watch, such as
+`Watching: Green, Blue`, `Watching: Blue (Green offline)`, or `Offline`. Every
+15 seconds the bot checks:
 
+- each server's collector (`/p99-logger/<server>/health.json`), when its log
+  is in the collector volume
+- that new log lines are being read
+- that both stream channels exist, are writable, and accept posts
+- Redis, the database, and the watch refresh, any of which makes the whole bot
+  `Offline`
+
+A change must last 45 seconds before it counts, and servers get three minutes
+to connect after a restart. Quiet auction logs are not an outage. Each outage
+pings `@everyone` once in the error log channel and names the failed piece;
+recovery is posted without a ping. The bot needs the Mention Everyone
+permission in that channel. The bot cannot report its own crash or a Discord
+outage while either is happening.
 ### Log retention
 
 Every Compose service uses Docker's rotating `local` log driver. By default,

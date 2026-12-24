@@ -8,6 +8,7 @@ import {
 import { serverEnvKeys } from '../../config';
 import { gracefullyHandleError } from '../helpers/errors';
 import { getEnvironmentVariable } from '../helpers/env';
+import { recordStreamPost } from '../health/signals';
 
 export type AuctionData = {
 	buying: ItemType[];
@@ -63,7 +64,9 @@ export async function streamAuctionToAllStreamChannels(
 				allowedMentions: { users: [] },
 			});
 		}
+		recordStreamPost(server, 'embedded', true);
 	} catch (err) {
+		recordStreamPost(server, 'embedded', false);
 		await gracefullyHandleError(err);
 	}
 
@@ -75,7 +78,9 @@ export async function streamAuctionToAllStreamChannels(
 			);
 		}
 		await (classicChannel as TextChannel).send(rawAuction);
+		recordStreamPost(server, 'classic', true);
 	} catch (err) {
+		recordStreamPost(server, 'classic', false);
 		await gracefullyHandleError(err);
 	}
 }

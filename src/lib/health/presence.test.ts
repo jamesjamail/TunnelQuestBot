@@ -1,89 +1,59 @@
 import { describe, expect, it } from 'vitest';
-import {
-	buildPresenceSnapshot,
-	formatPresenceText,
-	recoveryNoticeMessage,
-	unhealthyAlertMessage,
-} from './presence';
+import { formatPresenceText, outageAlert, recoveryNotice } from './presence';
 
 describe('presence text', () => {
-	it('lists connected enabled servers', () => {
+	it('lists connected servers and marks the offline ones', () => {
 		expect(
 			formatPresenceText({
-				runtimeReady: true,
-				connectedServers: ['GREEN', 'BLUE'],
+				systemHealthy: true,
+				watchingServers: ['BLUE', 'GREEN'],
 				offlineServers: [],
 			}),
 		).toBe('Watching: Green, Blue');
-	});
-
-	it('marks a single enabled server offline without dropping the rest', () => {
 		expect(
 			formatPresenceText({
-				runtimeReady: true,
-				connectedServers: ['BLUE'],
+				systemHealthy: true,
+				watchingServers: ['BLUE'],
 				offlineServers: ['GREEN'],
 			}),
 		).toBe('Watching: Blue (Green offline)');
 	});
 
-	it('is Offline when the system cannot watch', () => {
+	it('is Offline when nothing can be watched', () => {
 		expect(
 			formatPresenceText({
-				runtimeReady: false,
-				connectedServers: ['GREEN', 'BLUE'],
+				systemHealthy: false,
+				watchingServers: ['GREEN', 'BLUE'],
 				offlineServers: [],
 			}),
 		).toBe('Offline');
 		expect(
 			formatPresenceText({
-				runtimeReady: true,
-				connectedServers: [],
+				systemHealthy: true,
+				watchingServers: [],
 				offlineServers: ['GREEN', 'BLUE'],
 			}),
 		).toBe('Offline');
 	});
+});
 
-	it('builds a snapshot from collector connectivity', () => {
-		expect(
-			buildPresenceSnapshot({
-				runtimeReady: true,
-				collectors: [
-					{ server: 'GREEN', connected: false },
-					{ server: 'BLUE', connected: true },
-				],
-			}),
-		).toEqual({
-			presenceText: 'Watching: Blue (Green offline)',
-			systemHealthy: true,
-			connectedServers: ['Blue'],
-			offlineServers: ['Green'],
+describe('health notices', () => {
+	it('mentions everyone for outages only', () => {
+		const alert = outageAlert(
+			new Map([['REDIS', 'not responding']]),
+			'Offline',
+		);
+		expect(alert).toEqual({
+			content: [
+				'@everyone TunnelQuestBot health alert',
+				'- Redis problem: not responding',
+				'Nothing is being watched right now.',
+			].join('\n'),
+			allowedMentions: { parse: ['everyone'] },
 		});
-	});
 
-	it('keeps alert text free of private collector details', () => {
-		const leaked = [
-			'ExampleGreenCharacter',
-			'EXAMPLE_GREEN_LOGIN_ACCOUNT',
-			'death',
-			'ecommons',
-			'999000999',
-			'/p99-logger',
-		];
-		const messages = [
-			unhealthyAlertMessage(),
-			recoveryNoticeMessage(['Green', 'Blue']),
-			formatPresenceText({
-				runtimeReady: true,
-				connectedServers: ['BLUE'],
-				offlineServers: ['GREEN'],
-			}),
-		];
-
-		for (const message of messages) {
-			for (const secret of leaked) {
-				expect(message).not.toContain(secret);
-			}
-		}
+		const recovery = recoveryNotice(['REDIS'], 'Watching: Green');
+		expect(recovery.content).not.toContain('@everyone');
+		expect(recovery.allowedMentions).toEqual({ parse: [] });
 	});
 });

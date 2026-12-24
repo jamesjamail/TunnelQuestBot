@@ -1,100 +1,75 @@
-import { ActivityType, type Client, type TextChannel } from 'discord.js';
-import { client as defaultClient } from '../../index';
+import {
+	ActivityType,
+	Events,
+	type Client,
+	type MessageCreateOptions,
+	type TextChannel,
+} from 'discord.js';
 import { config, enabledServers } from '../../config';
 import { gracefullyHandleError } from '../helpers/errors';
+import { healthRootPath } from './collectorHealth';
+import { formatPresenceText, outageAlert, recoveryNotice } from './presence';
 import {
-	healthRootPath,
-	readEnabledCollectorSnapshots,
-	shouldUseCollectorHealth,
-} from './collectorHealth';
-import {
-	buildPresenceSnapshot,
-	recoveryNoticeMessage,
-	unhealthyAlertMessage,
-	type PresenceSnapshot,
-} from './presence';
+	collectHealthProblems,
+	SYSTEM_COMPONENTS,
+	withTimeout,
+	type HealthComponent,
+	type HealthProblems,
+} from './probes';
 
 //	Discord allows about five presence updates per 20 seconds. Poll slowly,
 //	publish only when the coarse text changes, and wait out brief reconnects.
 export const PRESENCE_POLL_MS = 15_000;
 export const PRESENCE_DEBOUNCE_MS = 45_000;
-export const STARTUP_ALERT_GRACE_MS = 90_000;
+//	A collector may take up to 165 seconds to log in after a deploy.
+export const STARTUP_GRACE_MS = 180_000;
+//	Longer than a probe: giving up on a send that later lands would ping twice.
+const NOTICE_TIMEOUT_MS = 30_000;
 
 export type PresenceMonitorOptions = {
-	client?: Client;
 	now?: () => number;
 	pollMs?: number;
 	debounceMs?: number;
 	startupGraceMs?: number;
-	isRuntimeReady?: () => boolean;
+	probeTimeoutMs?: number;
 	healthRoot?: string;
 	setIntervalFn?: typeof setInterval;
 	clearIntervalFn?: typeof clearInterval;
 };
 
-type MonitorState = {
-	publishedText?: string;
-	pendingText?: string;
-	pendingSince?: number;
-	alertedUnhealthy: boolean;
-	startedAt: number;
-	runtimeWasReady: boolean;
+//	Each component is debounced on its own, so one flapping server can neither
+//	delay reporting another's outage nor be swept into it by a brief blip.
+type ComponentState = {
+	seenHealthy: boolean;
+	down: boolean;
+	problem?: string;
+	//	when the probes started disagreeing with `down`
+	changedSince?: number;
 };
 
-let intervalHandle: ReturnType<typeof setInterval> | undefined;
-let activeClient: Client | undefined;
-let monitorState: MonitorState | undefined;
-let monitorOptions: PresenceMonitorOptions | undefined;
+type Monitor = {
+	client: Client;
+	options: PresenceMonitorOptions;
+	startedAt: number;
+	components: Map<HealthComponent, ComponentState>;
+	//	outages the error channel has accepted an alert for
+	alerted: Set<HealthComponent>;
+	publishedText?: string;
+	polling: boolean;
+	interval?: ReturnType<typeof setInterval>;
+	republish: () => void;
+};
+
+let monitor: Monitor | undefined;
 let runtimeReady = false;
-let pollInFlight = false;
 
 export function setPresenceRuntimeReady(ready: boolean): void {
 	runtimeReady = ready;
 }
 
-export function isPresenceRuntimeReady(): boolean {
-	return runtimeReady;
-}
-
-function currentNow(options: PresenceMonitorOptions): number {
-	return options.now?.() ?? Date.now();
-}
-
-function currentRuntimeReady(options: PresenceMonitorOptions): boolean {
-	return options.isRuntimeReady?.() ?? runtimeReady;
-}
-
-export function readPresenceSnapshot(
-	options: PresenceMonitorOptions = {},
-): PresenceSnapshot {
-	const parsed = config();
-	const healthRoot = options.healthRoot ?? healthRootPath();
-	const nowMs = currentNow(options);
-	const collectors = readEnabledCollectorSnapshots({
-		servers: enabledServers(parsed),
-		healthRoot,
-		nowSeconds: Math.floor(nowMs / 1000),
-		useCollectorHealth: shouldUseCollectorHealth({
-			fakeLogs: parsed.FAKE_LOGS,
-			healthRoot,
-		}),
-	});
-
-	return buildPresenceSnapshot({
-		runtimeReady: currentRuntimeReady(options),
-		collectors,
-	});
-}
-
-async function applyPresence(
-	client: Client,
-	presenceText: string,
-	systemHealthy: boolean,
-): Promise<void> {
-	if (!client.user) return;
-
-	await client.user.setPresence({
-		status: systemHealthy ? 'online' : 'dnd',
+function applyPresence(client: Client, presenceText: string): void {
+	client.user?.setPresence({
+		status: presenceText === 'Offline' ? 'dnd' : 'online',
 		activities: [
 			{
 				name: presenceText,
@@ -105,136 +80,171 @@ async function applyPresence(
 	});
 }
 
-async function postErrorChannelNotice(message: string): Promise<void> {
-	const active = activeClient ?? defaultClient;
-	if (!active.isReady()) {
-		throw new Error(
-			'Discord client is not ready; health notice was logged to console only.',
-		);
-	}
-
-	const channel = await active.channels.fetch(config().ERROR_LOG_CHANNEL_ID);
-	if (!channel?.isTextBased()) {
-		throw new Error('Error log channel specified is invalid.');
-	}
-
-	await (channel as TextChannel).send(message);
-}
-
-async function alertUnhealthy(): Promise<void> {
-	await gracefullyHandleError(new Error(unhealthyAlertMessage()));
-}
-
-async function notifyRecovery(snapshot: PresenceSnapshot): Promise<void> {
+//	Sent directly rather than through gracefullyHandleError, whose deduping and
+//	rate limit would swallow a second outage shortly after the first.
+async function postNotice(
+	client: Client,
+	notice: MessageCreateOptions,
+): Promise<boolean> {
+	console.warn(`[health] ${notice.content}`);
 	try {
-		await postErrorChannelNotice(
-			recoveryNoticeMessage(snapshot.connectedServers),
+		if (!client.isReady()) throw new Error('Discord client is not ready');
+		await withTimeout(
+			(async () => {
+				const channel = await client.channels.fetch(
+					config().ERROR_LOG_CHANNEL_ID,
+				);
+				if (!channel?.isTextBased()) {
+					throw new Error('Error log channel specified is invalid.');
+				}
+				await (channel as TextChannel).send(notice);
+			})(),
+			NOTICE_TIMEOUT_MS,
 		);
+		return true;
 	} catch (error) {
-		console.error('ERROR POSTING HEALTH RECOVERY NOTICE: ', error);
+		console.error('ERROR POSTING HEALTH NOTICE, WILL RETRY: ', error);
+		return false;
 	}
 }
 
-function shouldPublish(
-	state: MonitorState,
-	snapshot: PresenceSnapshot,
+function updateComponents(
+	active: Monitor,
+	components: readonly HealthComponent[],
+	problems: HealthProblems,
 	nowMs: number,
-	debounceMs: number,
-	runtimeReady: boolean,
-	graceElapsed: boolean,
-): boolean {
-	if (snapshot.presenceText === state.publishedText) {
-		state.pendingText = undefined;
-		state.pendingSince = undefined;
-		return false;
-	}
+): void {
+	const debounceMs = active.options.debounceMs ?? PRESENCE_DEBOUNCE_MS;
+	const graceMs = active.options.startupGraceMs ?? STARTUP_GRACE_MS;
+	const graceElapsed = nowMs - active.startedAt >= graceMs;
 
-	//	Healthy watching states can appear as soon as they are observed. Offline
-	//	and partial-outage texts wait out brief reconnects, including startup.
-	if (snapshot.systemHealthy && snapshot.offlineServers.length === 0) {
-		return true;
-	}
+	for (const component of components) {
+		const state = active.components.get(component) ?? {
+			seenHealthy: false,
+			down: false,
+		};
+		active.components.set(component, state);
 
-	if (state.publishedText === undefined && !runtimeReady && !graceElapsed) {
-		return false;
-	}
+		const problem = problems.get(component);
+		const failing = problem !== undefined;
+		if (failing) state.problem = problem;
+		else state.seenHealthy = true;
 
-	if (state.pendingText !== snapshot.presenceText) {
-		state.pendingText = snapshot.presenceText;
-		state.pendingSince = nowMs;
-		return false;
-	}
+		if (failing === state.down) {
+			state.changedSince = undefined;
+			continue;
+		}
 
-	return (
-		state.pendingSince !== undefined &&
-		nowMs - state.pendingSince >= debounceMs
+		state.changedSince ??= nowMs;
+		const settled = nowMs - state.changedSince >= debounceMs;
+		//	still starting up is not an outage until the grace period is over
+		const mayChange = !failing || state.seenHealthy || graceElapsed;
+		if (settled && mayChange) {
+			state.down = failing;
+			state.changedSince = undefined;
+		}
+	}
+}
+
+//	Undefined while startup leaves nothing truthful to show yet.
+function currentPresenceText(active: Monitor): string | undefined {
+	const servers = enabledServers();
+	const starting = (component: HealthComponent) => {
+		const state = active.components.get(component);
+		return !state?.seenHealthy && !state?.down;
+	};
+	const isDown = (component: HealthComponent) =>
+		active.components.get(component)?.down === true;
+
+	const systemHealthy = !SYSTEM_COMPONENTS.some(isDown);
+	const watchingServers = servers.filter(
+		(server) => !isDown(server) && !starting(server),
 	);
+
+	if (systemHealthy) {
+		if (SYSTEM_COMPONENTS.some(starting)) return undefined;
+		if (watchingServers.length === 0 && servers.some(starting)) {
+			return undefined;
+		}
+	}
+
+	return formatPresenceText({
+		systemHealthy,
+		watchingServers,
+		offlineServers: servers.filter(isDown),
+	});
+}
+
+async function postNotices(
+	active: Monitor,
+	presenceText: string,
+): Promise<void> {
+	const newOutages: HealthProblems = new Map();
+	const recovered: HealthComponent[] = [];
+	for (const [component, state] of active.components) {
+		if (state.down && !active.alerted.has(component)) {
+			newOutages.set(component, state.problem ?? 'unknown problem');
+		} else if (!state.down && active.alerted.has(component)) {
+			recovered.push(component);
+		}
+	}
+
+	//	Record only what Discord accepted; anything else is retried next poll.
+	if (
+		newOutages.size > 0 &&
+		(await postNotice(active.client, outageAlert(newOutages, presenceText)))
+	) {
+		for (const component of newOutages.keys()) {
+			active.alerted.add(component);
+		}
+	}
+	if (
+		recovered.length > 0 &&
+		(await postNotice(
+			active.client,
+			recoveryNotice(recovered, presenceText),
+		))
+	) {
+		for (const component of recovered) active.alerted.delete(component);
+	}
 }
 
 export async function pollPresenceMonitor(): Promise<void> {
-	if (!activeClient || !monitorState || !monitorOptions) return;
-	if (pollInFlight) return;
-	pollInFlight = true;
+	const active = monitor;
+	if (!active || active.polling) return;
+	active.polling = true;
 
 	try {
-		await pollPresenceMonitorOnce();
-	} finally {
-		pollInFlight = false;
-	}
-}
-
-async function pollPresenceMonitorOnce(): Promise<void> {
-	if (!activeClient || !monitorState || !monitorOptions) return;
-
-	const options = monitorOptions;
-	const state = monitorState;
-	const nowMs = currentNow(options);
-	const snapshot = readPresenceSnapshot(options);
-	const debounceMs = options.debounceMs ?? PRESENCE_DEBOUNCE_MS;
-	const startupGraceMs = options.startupGraceMs ?? STARTUP_ALERT_GRACE_MS;
-	const runtimeReadyNow = currentRuntimeReady(options);
-	const graceElapsed = nowMs - state.startedAt >= startupGraceMs;
-
-	if (runtimeReadyNow) {
-		state.runtimeWasReady = true;
-	}
-
-	if (
-		shouldPublish(
-			state,
-			snapshot,
+		const nowMs = active.options.now?.() ?? Date.now();
+		const servers = enabledServers();
+		const problems = await collectHealthProblems({
+			client: active.client,
+			servers,
+			healthRoot: active.options.healthRoot ?? healthRootPath(),
 			nowMs,
-			debounceMs,
-			runtimeReadyNow,
-			graceElapsed,
-		)
-	) {
-		await applyPresence(
-			activeClient,
-			snapshot.presenceText,
-			snapshot.systemHealthy,
+			runtimeReady,
+			timeoutMs: active.options.probeTimeoutMs,
+		});
+		//	stopped or restarted while the probes were running
+		if (monitor !== active) return;
+
+		updateComponents(
+			active,
+			[...SYSTEM_COMPONENTS, ...servers],
+			problems,
+			nowMs,
 		);
-		state.publishedText = snapshot.presenceText;
-		state.pendingText = undefined;
-		state.pendingSince = undefined;
-	}
 
-	const publishedUnhealthy = state.publishedText === 'Offline';
-	const mayAlert = state.runtimeWasReady || graceElapsed;
+		const presenceText = currentPresenceText(active);
+		if (presenceText === undefined) return;
 
-	if (publishedUnhealthy && mayAlert && !state.alertedUnhealthy) {
-		state.alertedUnhealthy = true;
-		await alertUnhealthy();
-		return;
-	}
-
-	if (
-		!publishedUnhealthy &&
-		state.publishedText !== undefined &&
-		state.alertedUnhealthy
-	) {
-		state.alertedUnhealthy = false;
-		await notifyRecovery(snapshot);
+		if (presenceText !== active.publishedText) {
+			applyPresence(active.client, presenceText);
+			active.publishedText = presenceText;
+		}
+		await postNotices(active, presenceText);
+	} finally {
+		active.polling = false;
 	}
 }
 
@@ -244,32 +254,35 @@ export function startPresenceMonitor(
 ): void {
 	stopPresenceMonitor();
 
-	activeClient = client;
-	monitorOptions = { ...options, client };
-	monitorState = {
-		alertedUnhealthy: false,
-		startedAt: currentNow(monitorOptions),
-		runtimeWasReady: currentRuntimeReady(monitorOptions),
+	const active: Monitor = {
+		client,
+		options,
+		startedAt: options.now?.() ?? Date.now(),
+		components: new Map(),
+		alerted: new Set(),
+		polling: false,
+		//	Discord forgets our presence whenever the gateway re-identifies
+		republish: () => {
+			if (active.publishedText !== undefined) {
+				applyPresence(client, active.publishedText);
+			}
+		},
 	};
+	monitor = active;
+	client.on(Events.ShardReady, active.republish);
 
-	const pollMs = options.pollMs ?? PRESENCE_POLL_MS;
 	const setIntervalFn = options.setIntervalFn ?? setInterval;
-	intervalHandle = setIntervalFn(() => {
+	active.interval = setIntervalFn(() => {
 		void pollPresenceMonitor().catch((error) =>
 			gracefullyHandleError(error),
 		);
-	}, pollMs);
+	}, options.pollMs ?? PRESENCE_POLL_MS);
 }
 
 export function stopPresenceMonitor(): void {
-	if (intervalHandle !== undefined) {
-		const clearIntervalFn =
-			monitorOptions?.clearIntervalFn ?? clearInterval;
-		clearIntervalFn(intervalHandle);
-		intervalHandle = undefined;
-	}
-	activeClient = undefined;
-	monitorState = undefined;
-	monitorOptions = undefined;
-	pollInFlight = false;
+	if (!monitor) return;
+	const clearIntervalFn = monitor.options.clearIntervalFn ?? clearInterval;
+	clearIntervalFn(monitor.interval);
+	monitor.client.off(Events.ShardReady, monitor.republish);
+	monitor = undefined;
 }

@@ -1,91 +1,57 @@
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
-import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
-	collectorHealthPath,
-	isCollectorHealthFresh,
+	collectorHealthProblem,
 	publicServerName,
-	readEnabledCollectorSnapshots,
-	shouldUseCollectorHealth,
 	sortPublicServerNames,
+	usesCollectorHealth,
 } from './collectorHealth';
 
 const NOW = 1_700_000_000;
 
-function healthyFile(overrides: Record<string, unknown> = {}) {
-	return {
-		state: 'connected',
-		timestamp: NOW,
-		messages: 12,
-		packets: 40,
-		last_received_seconds: 3,
-		...overrides,
-	};
+function problem(overrides: Record<string, unknown> = {}) {
+	return collectorHealthProblem(
+		{
+			state: 'connected',
+			timestamp: NOW,
+			messages: 12,
+			packets: 40,
+			last_received_seconds: 3,
+			...overrides,
+		},
+		NOW,
+	);
 }
 
 describe('collector health', () => {
-	const tempDirs: string[] = [];
-
-	afterEach(() => {
-		for (const dir of tempDirs) {
-			rmSync(dir, { recursive: true, force: true });
-		}
-		tempDirs.length = 0;
-	});
-
 	it('treats a connected, fresh, unpaused collector as healthy', () => {
-		expect(isCollectorHealthFresh(healthyFile(), NOW)).toBe(true);
+		expect(problem()).toBeUndefined();
+		expect(problem({ timestamp: NOW + 0.9 })).toBeUndefined();
 	});
 
-	it('treats pause, disconnect, and stale health as unhealthy', () => {
-		expect(
-			isCollectorHealthFresh(healthyFile({ paused: 'death' }), NOW),
-		).toBe(false);
-		expect(
-			isCollectorHealthFresh(healthyFile({ state: 'disconnected' }), NOW),
-		).toBe(false);
-		expect(
-			isCollectorHealthFresh(healthyFile({ timestamp: NOW - 61 }), NOW),
-		).toBe(false);
-		expect(
-			isCollectorHealthFresh(
-				healthyFile({ last_received_seconds: 60 }),
-				NOW,
-			),
-		).toBe(false);
-	});
-
-	it('does not use JSONL age when deciding collector health', () => {
-		const root = mkdtempSync(join(tmpdir(), 'tqb-health-'));
-		tempDirs.push(root);
-		mkdirSync(join(root, 'green'));
-		writeFileSync(
-			collectorHealthPath(root, 'GREEN'),
-			JSON.stringify(healthyFile()),
+	it('names each way a collector can be unhealthy', () => {
+		expect(problem({ state: 'disconnected' })).toContain('not connected');
+		expect(problem({ timestamp: NOW - 61 })).toContain('stopped reporting');
+		expect(problem({ last_received_seconds: 60 })).toContain(
+			'not receiving',
 		);
-		writeFileSync(join(root, 'green', 'chat.jsonl'), '');
-
-		expect(
-			shouldUseCollectorHealth({ fakeLogs: false, healthRoot: root }),
-		).toBe(true);
-		expect(
-			readEnabledCollectorSnapshots({
-				servers: ['GREEN'],
-				healthRoot: root,
-				nowSeconds: NOW,
-				useCollectorHealth: true,
-			}),
-		).toEqual([{ server: 'GREEN', connected: true }]);
+		expect(collectorHealthProblem(undefined, NOW)).toContain('missing');
 	});
 
-	it('skips collector files when fake logs are enabled', () => {
-		expect(
-			shouldUseCollectorHealth({
-				fakeLogs: true,
-				healthRoot: '/p99-logger',
-			}),
-		).toBe(false);
+	it('does not reveal why a collector paused', () => {
+		expect(problem({ paused: 'death' })).toBe('logger is paused');
+	});
+
+	it('applies only to servers whose log is in the collector volume', () => {
+		const healthRoot = join('/', 'p99-logger');
+		const uses = (logFilePath: string | undefined, fakeLogs = false) =>
+			usesCollectorHealth({ fakeLogs, healthRoot, logFilePath });
+
+		expect(uses(join(healthRoot, 'green', 'chat.jsonl'))).toBe(true);
+		expect(uses(join('/', 'logs', 'eqlog.txt'))).toBe(false);
+		expect(uses(join('/', 'p99-logger-old', 'chat.jsonl'))).toBe(false);
+		expect(uses(undefined)).toBe(false);
+		expect(uses(join(healthRoot, 'green', 'chat.jsonl'), true)).toBe(false);
 	});
 
 	it('exposes only public server names', () => {

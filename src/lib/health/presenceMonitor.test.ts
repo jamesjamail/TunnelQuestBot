@@ -1,17 +1,30 @@
 import { vi } from 'vitest';
 vi.mock('../../index', () => import('../../test/mocks/discordClient'));
+vi.mock('../../prisma/init', () => import('../../test/mocks/prisma'));
+vi.mock('../../redis/init', () => import('../../test/mocks/redis'));
 vi.mock('../helpers/errors', () => ({
 	gracefullyHandleError: vi.fn(async () => undefined),
 }));
 
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { EventEmitter } from 'events';
+import {
+	appendFileSync,
+	mkdtempSync,
+	mkdirSync,
+	rmSync,
+	writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Client } from 'discord.js';
-import { ActivityType } from 'discord.js';
-import { gracefullyHandleError } from '../helpers/errors';
-import { client, makeTextChannelStub } from '../../test/mocks/discordClient';
+import {
+	client as mockClient,
+	makeTextChannelStub,
+	resetChannelCache,
+} from '../../test/mocks/discordClient';
+import { prisma } from '../../test/mocks/prisma';
+import { redis } from '../../test/mocks/redis';
 import { resetConfigCache } from '../../config';
 import { collectorHealthPath } from './collectorHealth';
 import {
@@ -20,229 +33,361 @@ import {
 	startPresenceMonitor,
 	stopPresenceMonitor,
 } from './presenceMonitor';
-import { unhealthyAlertMessage } from './presence';
+import {
+	recordLogLine,
+	recordStreamPost,
+	recordWatchRefresh,
+	registerLogReader,
+	resetHealthSignals,
+} from './signals';
 
-const NOW_MS = 1_700_000_000_000;
+type ServerName = 'GREEN' | 'BLUE';
+type Notice = { content: string; allowedMentions: { parse: string[] } };
 
-function writeHealth(
-	root: string,
-	server: 'green' | 'blue' | 'red',
-	body: Record<string, unknown>,
-) {
-	mkdirSync(join(root, server), { recursive: true });
-	writeFileSync(
-		collectorHealthPath(root, server.toUpperCase() as 'GREEN'),
-		JSON.stringify(body),
-	);
-}
-
-function connectedHealth(nowSeconds: number) {
-	return {
-		state: 'connected',
-		timestamp: nowSeconds,
-		messages: 4,
-		packets: 9,
-		last_received_seconds: 2,
-	};
-}
+const NEVER = () => new Promise<never>(() => undefined);
+const BOTH = 'Watching: Green, Blue';
+const GREEN_DOWN = 'Watching: Blue (Green offline)';
 
 describe('presence monitor', () => {
-	const tempDirs: string[] = [];
-	let nowMs = NOW_MS;
-	const setPresence = vi.fn(async () => undefined);
-	const fakeClient = {
+	let root: string;
+	let nowMs: number;
+	let collectors: Record<ServerName, boolean>;
+	const setPresence = vi.fn();
+	const errorChannel = makeTextChannelStub('errors');
+	const send = errorChannel.send as unknown as ReturnType<typeof vi.fn>;
+	const fakeClient = Object.assign(new EventEmitter(), {
 		user: { setPresence },
 		isReady: () => true,
-		channels: client.channels,
-	} as unknown as Client;
+		channels: mockClient.channels,
+	}) as unknown as Client;
+
+	const logPath = (server: ServerName) =>
+		join(root, server.toLowerCase(), 'chat.jsonl');
+	const presence = () =>
+		setPresence.mock.lastCall?.[0].activities[0].state as
+			| string
+			| undefined;
+	const notices = () => send.mock.calls.map(([notice]) => notice as Notice);
+
+	function useLogPath(server: ServerName, path: string) {
+		process.env[`SERVERS_${server}_LOG_FILE_PATH`] = path;
+		resetConfigCache();
+	}
+
+	function writeCollectorHealth() {
+		for (const server of ['GREEN', 'BLUE'] as const) {
+			writeFileSync(
+				collectorHealthPath(root, server),
+				JSON.stringify({
+					state: collectors[server] ? 'connected' : 'disconnected',
+					timestamp: nowMs / 1000,
+					last_received_seconds: 2,
+				}),
+			);
+		}
+	}
+
+	async function poll() {
+		writeCollectorHealth();
+		await pollPresenceMonitor();
+	}
+
+	//	polls every 15 seconds, as production does
+	async function pollFor(seconds: number) {
+		for (let elapsed = 0; elapsed < seconds; elapsed += 15) {
+			nowMs += 15_000;
+			await poll();
+		}
+	}
+
+	function start() {
+		startPresenceMonitor(fakeClient, {
+			healthRoot: root,
+			now: () => nowMs,
+			probeTimeoutMs: 20,
+			setIntervalFn: (() => 0) as unknown as typeof setInterval,
+			clearIntervalFn: (() =>
+				undefined) as unknown as typeof clearInterval,
+		});
+	}
 
 	beforeEach(() => {
-		nowMs = NOW_MS;
-		setPresence.mockClear();
-		vi.mocked(gracefullyHandleError).mockClear();
-		vi.mocked(client.channels.fetch).mockResolvedValue(
-			makeTextChannelStub() as never,
-		);
+		root = mkdtempSync(join(tmpdir(), 'tqb-presence-'));
+		nowMs = 1_700_000_000_000;
+		collectors = { GREEN: true, BLUE: true };
 		process.env.FAKE_LOGS = 'false';
-		process.env.SERVERS_BLUE_LOG_FILE_PATH = '/p99-logger/blue/chat.jsonl';
-		process.env.SERVERS_GREEN_LOG_FILE_PATH =
-			'/p99-logger/green/chat.jsonl';
+		for (const server of ['GREEN', 'BLUE'] as const) {
+			mkdirSync(join(root, server.toLowerCase()));
+			writeFileSync(logPath(server), '');
+			useLogPath(server, logPath(server));
+		}
 		delete process.env.SERVERS_RED_STREAM_CHANNEL_CLASSIC_ID;
 		delete process.env.SERVERS_RED_STREAM_CHANNEL_EMBEDDED_ID;
 		resetConfigCache();
+		resetChannelCache();
+		vi.mocked(mockClient.channels.fetch).mockResolvedValue(
+			errorChannel as never,
+		);
+		vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		vi.spyOn(console, 'error').mockImplementation(() => undefined);
 		setPresenceRuntimeReady(true);
 	});
 
 	afterEach(() => {
 		stopPresenceMonitor();
+		resetHealthSignals();
 		process.env.FAKE_LOGS = 'true';
 		delete process.env.SERVERS_BLUE_LOG_FILE_PATH;
 		delete process.env.SERVERS_GREEN_LOG_FILE_PATH;
 		process.env.SERVERS_RED_STREAM_CHANNEL_CLASSIC_ID = 'RED-classic';
 		process.env.SERVERS_RED_STREAM_CHANNEL_EMBEDDED_ID = 'RED-embedded';
-		resetConfigCache();
-		for (const dir of tempDirs) {
-			rmSync(dir, { recursive: true, force: true });
+		redis.ping.mockImplementation(async () => 'PONG');
+		prisma.watch.findFirst.mockImplementation(async () => null);
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	it('shows every connected server and stays quiet with no auctions', async () => {
+		start();
+		registerLogReader('GREEN', logPath('GREEN'));
+		await poll();
+		expect(presence()).toBe(BOTH);
+
+		await pollFor(600);
+		expect(presence()).toBe(BOTH);
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('pings @everyone once when one server goes offline, then posts recovery', async () => {
+		start();
+		await poll();
+		collectors.GREEN = false;
+		await pollFor(45);
+		expect(presence()).toBe(BOTH);
+
+		await pollFor(120);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()).toEqual([
+			{
+				content: [
+					'@everyone TunnelQuestBot health alert',
+					'- Green is offline: logger is not connected to the game server',
+					'Watching: Blue (Green offline).',
+				].join('\n'),
+				allowedMentions: { parse: ['everyone'] },
+			},
+		]);
+
+		collectors.GREEN = true;
+		await pollFor(120);
+		expect(presence()).toBe(BOTH);
+		expect(notices()).toHaveLength(2);
+		expect(notices()[1]).toEqual({
+			content: 'TunnelQuestBot recovered: Green. Watching: Green, Blue.',
+			allowedMentions: { parse: [] },
+		});
+	});
+
+	it('alerts separately when the second server also goes offline', async () => {
+		start();
+		await poll();
+		collectors.GREEN = false;
+		await pollFor(60);
+		collectors.BLUE = false;
+		await pollFor(60);
+
+		expect(presence()).toBe('Offline');
+		expect(notices()).toHaveLength(2);
+		expect(notices()[1].content).toContain('Blue is offline');
+		expect(notices()[1].content).not.toContain('Green');
+	});
+
+	it('ignores collector health for a server that reads its log elsewhere', async () => {
+		const elsewhere = join(root, '..', `${Date.now()}-eqlog.txt`);
+		writeFileSync(elsewhere, '');
+		try {
+			useLogPath('GREEN', elsewhere);
+			collectors.GREEN = false;
+			start();
+			await poll();
+			expect(presence()).toBe(BOTH);
+		} finally {
+			rmSync(elsewhere);
 		}
-		tempDirs.length = 0;
 	});
 
-	function start(healthRoot: string, extra: Record<string, unknown> = {}) {
-		startPresenceMonitor(fakeClient, {
-			healthRoot,
-			now: () => nowMs,
-			debounceMs: 45_000,
-			startupGraceMs: 90_000,
-			setIntervalFn: (() => 0) as unknown as typeof setInterval,
-			clearIntervalFn: (() =>
-				undefined) as unknown as typeof clearInterval,
-			...extra,
-		});
-	}
+	it('republishes presence after Discord starts a new session', async () => {
+		start();
+		await poll();
+		setPresence.mockClear();
+		fakeClient.emit('shardReady', 0, undefined);
+		expect(presence()).toBe(BOTH);
 
-	it('publishes Watching text when enabled collectors are connected', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'tqb-presence-'));
-		tempDirs.push(root);
-		const nowSeconds = Math.floor(nowMs / 1000);
-		writeHealth(root, 'green', connectedHealth(nowSeconds));
-		writeHealth(root, 'blue', connectedHealth(nowSeconds));
-
-		start(root);
-		await pollPresenceMonitor();
-
-		expect(setPresence).toHaveBeenCalledWith({
-			status: 'online',
-			activities: [
-				{
-					name: 'Watching: Green, Blue',
-					type: ActivityType.Custom,
-					state: 'Watching: Green, Blue',
-				},
-			],
-		});
-		expect(gracefullyHandleError).not.toHaveBeenCalled();
+		stopPresenceMonitor();
+		setPresence.mockClear();
+		fakeClient.emit('shardReady', 0, undefined);
+		expect(setPresence).not.toHaveBeenCalled();
 	});
 
-	it('shows remaining servers when one enabled collector drops', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'tqb-presence-'));
-		tempDirs.push(root);
-		const nowSeconds = Math.floor(nowMs / 1000);
-		writeHealth(root, 'green', connectedHealth(nowSeconds));
-		writeHealth(root, 'blue', connectedHealth(nowSeconds));
+	it('retries an alert that Discord did not accept', async () => {
+		start();
+		await poll();
+		send.mockRejectedValueOnce(new Error('discord down'));
+		collectors.GREEN = false;
+		await pollFor(60);
+		expect(send).toHaveBeenCalledTimes(1);
 
-		start(root);
-		await pollPresenceMonitor();
+		await pollFor(60);
+		expect(send).toHaveBeenCalledTimes(2);
+	});
 
-		writeHealth(root, 'green', {
-			...connectedHealth(nowSeconds),
-			state: 'disconnected',
-		});
-		await pollPresenceMonitor();
-		expect(setPresence).toHaveBeenLastCalledWith(
-			expect.objectContaining({
-				activities: [
-					expect.objectContaining({
-						state: 'Watching: Green, Blue',
-					}),
-				],
-			}),
+	it('reports a steady outage while the other server flaps', async () => {
+		start();
+		await poll();
+		collectors.GREEN = false;
+		for (let index = 0; index < 5; index += 1) {
+			collectors.BLUE = !collectors.BLUE;
+			await pollFor(15);
+		}
+
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()).toHaveLength(1);
+	});
+
+	it('does not call a slow collector login an outage', async () => {
+		collectors = { GREEN: false, BLUE: false };
+		start();
+		await poll();
+		await pollFor(60);
+		expect(setPresence).not.toHaveBeenCalled();
+
+		collectors.BLUE = true;
+		await pollFor(15);
+		expect(presence()).toBe('Watching: Blue');
+
+		await pollFor(90);
+		collectors.GREEN = true;
+		await pollFor(15);
+		expect(presence()).toBe(BOTH);
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	it('alerts when startup never finishes', async () => {
+		setPresenceRuntimeReady(false);
+		start();
+		await poll();
+		await pollFor(165);
+		expect(setPresence).not.toHaveBeenCalled();
+
+		await pollFor(15);
+		expect(presence()).toBe('Offline');
+		expect(notices()[0].content).toContain('Bot startup problem');
+	});
+
+	it.each([
+		['Redis errors', () => redis.ping.mockRejectedValue(new Error('x'))],
+		['Redis hangs', () => redis.ping.mockImplementation(NEVER)],
+	])('goes offline when %s', async (_name, breakIt) => {
+		start();
+		await poll();
+		breakIt();
+		await pollFor(60);
+		expect(presence()).toBe('Offline');
+		expect(notices()[0].content).toContain('Redis problem: not responding');
+	});
+
+	it.each([
+		[
+			'errors',
+			() => prisma.watch.findFirst.mockRejectedValue(new Error('x')),
+		],
+		['hangs', () => prisma.watch.findFirst.mockImplementation(NEVER)],
+	])('goes offline when the database %s', async (_name, breakIt) => {
+		start();
+		await poll();
+		breakIt();
+		await pollFor(60);
+		expect(presence()).toBe('Offline');
+		expect(notices()[0].content).toContain(
+			'Database problem: not responding',
+		);
+	});
+
+	it('goes offline when watches stop refreshing', async () => {
+		start();
+		recordWatchRefresh(nowMs);
+		await poll();
+		await pollFor(165);
+		expect(presence()).toBe(BOTH);
+
+		await pollFor(75);
+		expect(presence()).toBe('Offline');
+		expect(notices()[0].content).toContain(
+			'watches are not being refreshed',
+		);
+	});
+
+	it('takes a server offline when its log grows but is not read', async () => {
+		start();
+		registerLogReader('GREEN', logPath('GREEN'));
+		await poll();
+
+		appendFileSync(logPath('GREEN'), 'read\n');
+		recordLogLine('GREEN');
+		await pollFor(120);
+		expect(presence()).toBe(BOTH);
+
+		appendFileSync(logPath('GREEN'), 'stuck\n');
+		await pollFor(120);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()[0].content).toContain('the bot is not reading it');
+
+		recordLogLine('GREEN');
+		await pollFor(60);
+		expect(presence()).toBe(BOTH);
+	});
+
+	it('takes a server offline when its log file disappears', async () => {
+		start();
+		registerLogReader('GREEN', logPath('GREEN'));
+		await poll();
+		rmSync(logPath('GREEN'));
+		await pollFor(60);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()[0].content).not.toContain(root);
+	});
+
+	it('takes a server offline after repeated posting failures', async () => {
+		start();
+		await poll();
+		recordStreamPost('GREEN', 'classic', false);
+		recordStreamPost('GREEN', 'classic', false);
+		await pollFor(60);
+		expect(presence()).toBe(BOTH);
+
+		recordStreamPost('GREEN', 'classic', false);
+		await pollFor(60);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()[0].content).toContain(
+			'posting to the classic stream channel is failing',
 		);
 
-		nowMs += 45_000;
-		const laterSeconds = Math.floor(nowMs / 1000);
-		writeHealth(root, 'green', {
-			state: 'disconnected',
-			timestamp: laterSeconds,
-			last_received_seconds: 2,
-		});
-		writeHealth(root, 'blue', connectedHealth(laterSeconds));
-		await pollPresenceMonitor();
-
-		expect(setPresence).toHaveBeenLastCalledWith({
-			status: 'online',
-			activities: [
-				{
-					name: 'Watching: Blue (Green offline)',
-					type: ActivityType.Custom,
-					state: 'Watching: Blue (Green offline)',
-				},
-			],
-		});
-		expect(gracefullyHandleError).not.toHaveBeenCalled();
+		recordStreamPost('GREEN', 'classic', true);
+		await pollFor(60);
+		expect(presence()).toBe(BOTH);
 	});
 
-	it('alerts the error channel once when the system becomes unhealthy', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'tqb-presence-'));
-		tempDirs.push(root);
-		const nowSeconds = Math.floor(nowMs / 1000);
-		writeHealth(root, 'green', connectedHealth(nowSeconds));
-		writeHealth(root, 'blue', connectedHealth(nowSeconds));
+	it('takes a server offline when a stream channel is gone or forbidden', async () => {
+		start();
+		await poll();
+		mockClient.channels.cache.delete('GREEN-embedded');
+		await pollFor(60);
+		expect(presence()).toBe(GREEN_DOWN);
 
-		start(root);
-		await pollPresenceMonitor();
-		expect(gracefullyHandleError).not.toHaveBeenCalled();
-
-		writeHealth(root, 'green', {
-			...connectedHealth(nowSeconds),
-			state: 'stopped',
-			paused: 'death',
-		});
-		writeHealth(root, 'blue', {
-			...connectedHealth(nowSeconds),
-			state: 'disconnected',
-		});
-
-		await pollPresenceMonitor();
-		expect(gracefullyHandleError).not.toHaveBeenCalled();
-
-		nowMs += 45_000;
-		const laterSeconds = Math.floor(nowMs / 1000);
-		writeHealth(root, 'green', {
-			state: 'stopped',
-			paused: 'death',
-			timestamp: laterSeconds,
-			last_received_seconds: 2,
-		});
-		writeHealth(root, 'blue', {
-			state: 'disconnected',
-			timestamp: laterSeconds,
-			last_received_seconds: 2,
-		});
-
-		await pollPresenceMonitor();
-		await pollPresenceMonitor();
-
-		expect(setPresence).toHaveBeenLastCalledWith({
-			status: 'dnd',
-			activities: [
-				{
-					name: 'Offline',
-					type: ActivityType.Custom,
-					state: 'Offline',
-				},
-			],
-		});
-		expect(gracefullyHandleError).toHaveBeenCalledTimes(1);
-		const alert = vi.mocked(gracefullyHandleError).mock.calls[0]?.[0];
-		expect(alert).toBeInstanceOf(Error);
-		expect((alert as Error).message).toBe(unhealthyAlertMessage());
-		expect((alert as Error).message).not.toContain('death');
-	});
-
-	it('does not treat a quiet JSONL file as unhealthy', async () => {
-		const root = mkdtempSync(join(tmpdir(), 'tqb-presence-'));
-		tempDirs.push(root);
-		const nowSeconds = Math.floor(nowMs / 1000);
-		writeHealth(root, 'green', connectedHealth(nowSeconds));
-		writeHealth(root, 'blue', connectedHealth(nowSeconds));
-		writeFileSync(join(root, 'green', 'chat.jsonl'), '');
-
-		start(root);
-		await pollPresenceMonitor();
-
-		expect(setPresence).toHaveBeenCalledWith(
-			expect.objectContaining({ status: 'online' }),
-		);
-		expect(gracefullyHandleError).not.toHaveBeenCalled();
+		const forbidden = makeTextChannelStub('GREEN-embedded');
+		forbidden.permissionsFor.mockReturnValue({ has: () => false });
+		mockClient.channels.cache.set('GREEN-embedded', forbidden);
+		await pollFor(60);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(notices()).toHaveLength(1);
 	});
 });

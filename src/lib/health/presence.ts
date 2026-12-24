@@ -1,75 +1,71 @@
-import {
-	publicServerName,
-	sortPublicServerNames,
-	type CollectorSnapshot,
-} from './collectorHealth';
+import type { MessageCreateOptions } from 'discord.js';
+import { publicServerName, sortPublicServerNames } from './collectorHealth';
+import type { HealthComponent, HealthProblems } from './probes';
 
-export type PresenceSnapshot = {
-	presenceText: string;
-	systemHealthy: boolean;
-	connectedServers: string[];
-	offlineServers: string[];
+const SYSTEM_LABELS: Partial<Record<HealthComponent, string>> = {
+	STARTUP: 'Bot startup',
+	REDIS: 'Redis',
+	DATABASE: 'Database',
 };
 
+function publicNames(servers: readonly string[]): string[] {
+	return sortPublicServerNames(servers).map(publicServerName);
+}
+
 export function formatPresenceText(options: {
-	runtimeReady: boolean;
-	connectedServers: readonly string[];
+	systemHealthy: boolean;
+	watchingServers: readonly string[];
 	offlineServers: readonly string[];
 }): string {
-	if (!options.runtimeReady || options.connectedServers.length === 0) {
+	if (!options.systemHealthy || options.watchingServers.length === 0) {
 		return 'Offline';
 	}
 
-	const connected = sortPublicServerNames(options.connectedServers).map(
-		publicServerName,
-	);
-	const offline = sortPublicServerNames(options.offlineServers).map(
-		publicServerName,
-	);
-
-	if (offline.length === 0) {
-		return `Watching: ${connected.join(', ')}`;
-	}
-
-	return `Watching: ${connected.join(', ')} (${offline.join(', ')} offline)`;
+	const watching = `Watching: ${publicNames(options.watchingServers).join(', ')}`;
+	return options.offlineServers.length === 0
+		? watching
+		: `${watching} (${publicNames(options.offlineServers).join(', ')} offline)`;
 }
 
-export function buildPresenceSnapshot(options: {
-	runtimeReady: boolean;
-	collectors: readonly CollectorSnapshot[];
-}): PresenceSnapshot {
-	const connectedServers = options.collectors
-		.filter((collector) => collector.connected)
-		.map((collector) => collector.server);
-	const offlineServers = options.collectors
-		.filter((collector) => !collector.connected)
-		.map((collector) => collector.server);
+function componentLabel(component: HealthComponent): string {
+	return SYSTEM_LABELS[component] ?? publicServerName(component);
+}
 
-	const presenceText = formatPresenceText({
-		runtimeReady: options.runtimeReady,
-		connectedServers,
-		offlineServers,
+function watchingSummary(presenceText: string): string {
+	return presenceText === 'Offline'
+		? 'Nothing is being watched right now.'
+		: `${presenceText}.`;
+}
+
+//	Discord pings @everyone only when the literal text is in the message content
+//	and allowedMentions opts in to it. The bot also needs the Mention Everyone
+//	permission in the channel; without it the message posts but pings nobody.
+export function outageAlert(
+	problems: HealthProblems,
+	presenceText: string,
+): MessageCreateOptions {
+	const lines = [...problems].map(([component, problem]) => {
+		const state = SYSTEM_LABELS[component] ? 'problem' : 'is offline';
+		return `- ${componentLabel(component)} ${state}: ${problem}`;
 	});
-
 	return {
-		presenceText,
-		systemHealthy: options.runtimeReady && connectedServers.length > 0,
-		connectedServers:
-			sortPublicServerNames(connectedServers).map(publicServerName),
-		offlineServers:
-			sortPublicServerNames(offlineServers).map(publicServerName),
+		content: [
+			'@everyone TunnelQuestBot health alert',
+			...lines,
+			watchingSummary(presenceText),
+		].join('\n'),
+		allowedMentions: { parse: ['everyone'] },
 	};
 }
 
-export function unhealthyAlertMessage(): string {
-	return 'TunnelQuestBot is unhealthy: no enabled servers are connected.';
-}
-
-export function recoveryNoticeMessage(
-	connectedServers: readonly string[],
-): string {
-	if (connectedServers.length === 0) {
-		return 'TunnelQuestBot recovered.';
-	}
-	return `TunnelQuestBot recovered and is watching ${connectedServers.join(', ')}.`;
+export function recoveryNotice(
+	components: readonly HealthComponent[],
+	presenceText: string,
+): MessageCreateOptions {
+	return {
+		content: `TunnelQuestBot recovered: ${components
+			.map(componentLabel)
+			.join(', ')}. ${watchingSummary(presenceText)}`,
+		allowedMentions: { parse: [] },
+	};
 }
