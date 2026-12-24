@@ -5,6 +5,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     ignore:
       #	@prisma/adapter-better-sqlite3 pins better-sqlite3 to a major of its
@@ -12,6 +14,15 @@ updates:
       #	native library, which the sqlite integration test rejects. Take the
       #	major when the adapter does.
       - dependency-name: better-sqlite3
+        update-types: ['version-update:semver-major']
+      #	Prisma 8 is a different ORM: `prisma generate` and `migrate deploy`
+      #	are gone, and SQLite support is Early Access. Stay on 7 until we
+      #	migrate on purpose.
+      - dependency-name: prisma
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@prisma/client'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@prisma/adapter-better-sqlite3'
         update-types: ['version-update:semver-major']
     groups:
       #	One PR per ecosystem rather than one per package. CI runs the full suite
@@ -26,8 +37,12 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
