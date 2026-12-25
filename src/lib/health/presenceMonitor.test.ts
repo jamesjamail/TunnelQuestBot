@@ -262,7 +262,7 @@ describe('presence monitor', () => {
 	});
 
 	it('waits for a slow alert instead of sending it twice', async () => {
-		let deliver = () => undefined as void;
+		let deliver: () => void = () => undefined;
 		send.mockImplementationOnce(
 			() =>
 				new Promise<void>((resolve) => {
