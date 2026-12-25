@@ -270,6 +270,10 @@ pull_dependency_images() {
 
 start_dependencies() {
 	cleanup_disabled_collectors
+	if ((${#COLLECTORS[@]} > 0)); then
+		# Docker would create this as root, and the loggers could not write to it.
+		mkdir -p "$HOME/.config/p99-logger-client" || return 1
+	fi
 	build_retention || return 1
 	note "Checking dependencies and collectors"
 	if ! "${COMPOSE[@]}" up -d --no-build --pull never --wait --wait-timeout 180 redis; then

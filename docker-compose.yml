@@ -64,6 +64,9 @@ services:
         bind:
           create_host_path: false
       - p99-logger-data:/data
+      # the PC that P99 sees, the same for every logger on this host
+      - ${HOME}/.config/p99-logger-client:/pc
+      - /etc/hostname:/pc-hostname:ro
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
@@ -94,6 +97,9 @@ services:
         bind:
           create_host_path: false
       - p99-logger-data:/data
+      # the PC that P99 sees, the same for every logger on this host
+      - ${HOME}/.config/p99-logger-client:/pc
+      - /etc/hostname:/pc-hostname:ro
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
@@ -124,6 +130,9 @@ services:
         bind:
           create_host_path: false
       - p99-logger-data:/data
+      # the PC that P99 sees, the same for every logger on this host
+      - ${HOME}/.config/p99-logger-client:/pc
+      - /etc/hostname:/pc-hostname:ro
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]

@@ -43,6 +43,12 @@ owned by that UID, and are mode 600, before starting them. Leave
 than `P99_LOGGER_IMAGE`. `install-cli` puts `manage` on PATH via `~/bin`
 (override with `TQB_BIN_DIR`).
 
+All collectors describe one PC to P99, using this host's name and
+`~/.config/p99-logger-client/profile.json`. The first collector to start
+creates that file, and updates never change it. `manage` creates the folder so
+that Docker does not make it as root. To change the profile, stop the
+collectors, edit the file, and start them again.
+
 Pull the promoted image, validate, back up when applicable, and start:
 
 ```sh
