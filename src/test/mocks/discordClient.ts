@@ -7,6 +7,7 @@ export function makeTextChannelStub(id = 'chan') {
 		id,
 		type: ChannelType.GuildText,
 		isTextBased: () => true,
+		permissionsFor: vi.fn(() => ({ has: () => true })),
 		send: vi.fn(async () => ({ startThread: vi.fn(async () => thread) })),
 	};
 }
@@ -30,6 +31,10 @@ export function resetChannelCache() {
 export const client = {
 	isReady: vi.fn(() => true),
 	login: vi.fn(async () => 'token'),
+	user: {
+		tag: 'TunnelQuestBot#0001',
+		setPresence: vi.fn(async () => undefined),
+	},
 	users: {
 		send: vi.fn(async () => ({})),
 		fetch: vi.fn(async () => ({ username: 'testuser' })),

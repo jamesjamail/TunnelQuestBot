@@ -77,7 +77,7 @@ npm run compose -- up --build
 ```
 
 That bakes the latest release tag into the image as `<tag>-dev` (for example
-`1.4.0-dev`). A checkout with no release tags gets `dev`. Plain
+`1.5.0-dev`). A checkout with no release tags gets `dev`. Plain
 `docker compose build` cannot see git tags, so it leaves the version as `dev`.
 
 Set `LOG_SOURCE_PATH` and the `SERVERS_*_LOG_FILE` names in `.env` first, or set
@@ -139,6 +139,24 @@ The credential files, JSONL logs, and health state are kept out of the bot
 image. The collectors run without capabilities, with read-only root
 filesystems, and use a named volume shared read-only with the bot.
 
+Discord presence shows what the bot can actually watch, such as
+`Watching: Green, Blue`, `Watching: Blue (Green offline)`, or `Offline`. Every
+15 seconds the bot checks:
+
+- each server's collector (`/p99-logger/<server>/health.json`), when its log
+  is in the collector volume
+- that new log lines are being read
+- that both stream channels exist, are writable, and accept posts
+- Redis, the database, and the watch refresh, any of which makes the whole bot
+  `Offline`
+
+A change must last 45 seconds before it counts. A disconnected collector gets
+195 seconds, enough to wait, log back in, and enter the zone, and servers get
+three minutes to connect after a bot restart. Quiet auction logs are not an outage. Each outage
+pings `@everyone` once in the error log channel and names the failed piece;
+recovery is posted without a ping. The bot needs the Mention Everyone
+permission in that channel. The bot cannot report its own crash or a Discord
+outage while either is happening.
 ### Log retention
 
 Every Compose service uses Docker's rotating `local` log driver. By default,
@@ -337,7 +355,7 @@ stack with fake credentials. Smoke testing applies migrations, runs the real
 fake-log writer once, checks all three log files, and validates runtime assets
 without logging in to Discord or P99.
 
-Publishing a GitHub Release whose tag is semver (`v1.4.0` or `v1.4.0-rc.1`)
+Publishing a GitHub Release whose tag is semver (`v1.5.0` or `v1.5.0-rc.1`)
 runs the same checks, builds the image with that version, smoke-tests the
 digest, then tags `dev/tunnelquestbot:<version>` and
 `dev/tunnelquestbot:<commit>`. It does not move `:latest`. A failed candidate

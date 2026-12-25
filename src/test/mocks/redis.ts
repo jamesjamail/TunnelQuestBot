@@ -11,6 +11,7 @@ function isLive(e: Entry | undefined): e is Entry {
 
 export const redis = {
 	clear: () => store.clear(),
+	ping: vi.fn(async () => 'PONG'),
 	get: vi.fn(async (key: string) =>
 		isLive(store.get(key)) ? store.get(key)!.value : null,
 	),
