@@ -11,6 +11,9 @@ export const READER_STALL_MS = 30_000;
 //	Watches are reloaded every minute; allow two misses before complaining.
 export const WATCH_REFRESH_STALE_MS = 180_000;
 export const POST_FAILURE_LIMIT = 3;
+//	Only an auction can prove posting works again, and there may not be one for
+//	hours. Lasting channel and permission faults are caught by their own probe.
+export const POST_FAILURE_EXPIRY_MS = 300_000;
 
 export type StreamKind = 'classic' | 'embedded';
 
@@ -23,7 +26,7 @@ type ReaderState = {
 };
 
 const readers = new Map<Server, ReaderState>();
-const postFailures = new Map<string, number>();
+const postFailures = new Map<string, { count: number; lastAt: number }>();
 let watchRefreshedAt: number | undefined;
 
 function fileSize(path: string): number | undefined {
@@ -59,7 +62,8 @@ export function logReaderProblem(
 	const size = fileSize(reader.path);
 	if (size === undefined) return 'log file is missing or unreadable';
 
-	if (reader.linesRead > reader.probedLines) {
+	//	after a rotation, whatever was waiting to be read no longer exists
+	if (reader.linesRead > reader.probedLines || size < reader.probedSize) {
 		reader.waitingSince = undefined;
 	} else if (size > reader.probedSize) {
 		reader.waitingSince ??= nowMs;
@@ -77,16 +81,32 @@ export function recordStreamPost(
 	server: Server,
 	kind: StreamKind,
 	succeeded: boolean,
+	nowMs: number = Date.now(),
 ): void {
 	const key = `${server}:${kind}`;
-	postFailures.set(key, succeeded ? 0 : (postFailures.get(key) ?? 0) + 1);
+	if (succeeded) {
+		postFailures.delete(key);
+		return;
+	}
+	postFailures.set(key, {
+		count: (postFailures.get(key)?.count ?? 0) + 1,
+		lastAt: nowMs,
+	});
 }
 
-export function streamPostProblem(server: Server): string | undefined {
-	const failing = (['classic', 'embedded'] as const).filter(
-		(kind) =>
-			(postFailures.get(`${server}:${kind}`) ?? 0) >= POST_FAILURE_LIMIT,
-	);
+export function streamPostProblem(
+	server: Server,
+	nowMs: number = Date.now(),
+): string | undefined {
+	const failing = (['classic', 'embedded'] as const).filter((kind) => {
+		const key = `${server}:${kind}`;
+		const failures = postFailures.get(key);
+		if (!failures || failures.count < POST_FAILURE_LIMIT) return false;
+		if (nowMs - failures.lastAt < POST_FAILURE_EXPIRY_MS) return true;
+		//	start counting again, so one later failure is not another outage
+		postFailures.delete(key);
+		return false;
+	});
 	return failing.length > 0
 		? `posting to the ${failing.join(' and ')} stream channel is failing`
 		: undefined;
