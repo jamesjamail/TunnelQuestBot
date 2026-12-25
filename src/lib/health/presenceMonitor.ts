@@ -1,6 +1,7 @@
 import {
 	ActivityType,
 	Events,
+	SnowflakeUtil,
 	type Client,
 	type MessageCreateOptions,
 	type TextChannel,
@@ -12,7 +13,6 @@ import { formatPresenceText, outageAlert, recoveryNotice } from './presence';
 import {
 	collectHealthProblems,
 	SYSTEM_COMPONENTS,
-	withTimeout,
 	type HealthComponent,
 	type HealthProblem,
 	type HealthProblems,
@@ -27,8 +27,6 @@ export const PRESENCE_DEBOUNCE_MS = 45_000;
 export const RECONNECT_DEBOUNCE_MS = 195_000;
 //	A collector may take up to 165 seconds to log in after a deploy.
 export const STARTUP_GRACE_MS = 180_000;
-//	Longer than a probe: giving up on a send that later lands would ping twice.
-const NOTICE_TIMEOUT_MS = 30_000;
 
 export type PresenceMonitorOptions = {
 	now?: () => number;
@@ -63,6 +61,8 @@ type Monitor = {
 	alerted: Set<HealthComponent>;
 	publishedText?: string;
 	polling: boolean;
+	//	a notice is on its way to Discord and may still arrive
+	posting: boolean;
 	interval?: ReturnType<typeof setInterval>;
 	republish: () => void;
 };
@@ -96,18 +96,19 @@ async function postNotice(
 	console.warn(`[health] ${notice.content}`);
 	try {
 		if (!client.isReady()) throw new Error('Discord client is not ready');
-		await withTimeout(
-			(async () => {
-				const channel = await client.channels.fetch(
-					config().ERROR_LOG_CHANNEL_ID,
-				);
-				if (!channel?.isTextBased()) {
-					throw new Error('Error log channel specified is invalid.');
-				}
-				await (channel as TextChannel).send(notice);
-			})(),
-			NOTICE_TIMEOUT_MS,
+		const channel = await client.channels.fetch(
+			config().ERROR_LOG_CHANNEL_ID,
 		);
+		if (!channel?.isTextBased()) {
+			throw new Error('Error log channel specified is invalid.');
+		}
+		//	discord.js resends when Discord is slow to answer. The nonce lets
+		//	Discord drop the copy if the first attempt did get through.
+		await (channel as TextChannel).send({
+			...notice,
+			nonce: SnowflakeUtil.generate().toString(),
+			enforceNonce: true,
+		});
 		return true;
 	} catch (error) {
 		console.error('ERROR POSTING HEALTH NOTICE, WILL RETRY: ', error);
@@ -259,7 +260,15 @@ export async function pollPresenceMonitor(): Promise<void> {
 			applyPresence(active.client, presenceText);
 			active.publishedText = presenceText;
 		}
-		await postNotices(active, presenceText);
+		//	Not awaited, so slow sends cannot hold up the checks. discord.js
+		//	bounds each attempt itself; giving up sooner would ping twice when an
+		//	abandoned send still arrived.
+		if (!active.posting) {
+			active.posting = true;
+			void postNotices(active, presenceText).finally(() => {
+				active.posting = false;
+			});
+		}
 	} finally {
 		active.polling = false;
 	}
@@ -278,7 +287,9 @@ export function startPresenceMonitor(
 		components: new Map(),
 		alerted: new Set(),
 		polling: false,
-		//	Discord forgets our presence whenever the gateway re-identifies
+		posting: false,
+		//	Discord forgets our presence when the gateway re-identifies, and an
+		//	update made while disconnected is lost even if the session resumes
 		republish: () => {
 			if (active.publishedText !== undefined) {
 				applyPresence(client, active.publishedText);
@@ -287,6 +298,7 @@ export function startPresenceMonitor(
 	};
 	monitor = active;
 	client.on(Events.ShardReady, active.republish);
+	client.on(Events.ShardResume, active.republish);
 
 	const setIntervalFn = options.setIntervalFn ?? setInterval;
 	active.interval = setIntervalFn(() => {
@@ -301,5 +313,6 @@ export function stopPresenceMonitor(): void {
 	const clearIntervalFn = monitor.options.clearIntervalFn ?? clearInterval;
 	clearIntervalFn(monitor.interval);
 	monitor.client.off(Events.ShardReady, monitor.republish);
+	monitor.client.off(Events.ShardResume, monitor.republish);
 	monitor = undefined;
 }

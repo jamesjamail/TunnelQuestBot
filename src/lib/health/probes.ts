@@ -151,7 +151,8 @@ export async function collectHealthProblems(options: {
 		const collector = collectorProblem(server, healthRoot, nowMs);
 		const botProblems = [
 			logReaderProblem(server, nowMs),
-			streamPostProblem(server) ?? streamChannelProblem(client, server),
+			streamPostProblem(server, nowMs) ??
+				streamChannelProblem(client, server),
 		].filter((problem) => problem !== undefined);
 		const descriptions = [
 			...(collector ? [collector.description] : []),

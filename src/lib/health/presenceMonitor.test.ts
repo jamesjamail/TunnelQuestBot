@@ -42,7 +42,12 @@ import {
 } from './signals';
 
 type ServerName = 'GREEN' | 'BLUE';
-type Notice = { content: string; allowedMentions: { parse: string[] } };
+type Notice = {
+	content: string;
+	allowedMentions: { parse: string[] };
+	nonce: string;
+	enforceNonce: boolean;
+};
 
 const NEVER = () => new Promise<never>(() => undefined);
 const BOTH = 'Watching: Green, Blue';
@@ -68,7 +73,12 @@ describe('presence monitor', () => {
 		setPresence.mock.lastCall?.[0].activities[0].state as
 			| string
 			| undefined;
-	const notices = () => send.mock.calls.map(([notice]) => notice as Notice);
+	const sent = () => send.mock.calls.map(([notice]) => notice as Notice);
+	const notices = () =>
+		sent().map(({ content, allowedMentions }) => ({
+			content,
+			allowedMentions,
+		}));
 
 	function useLogPath(server: ServerName, path: string) {
 		process.env[`SERVERS_${server}_LOG_FILE_PATH`] = path;
@@ -92,6 +102,8 @@ describe('presence monitor', () => {
 	async function poll() {
 		writeCollectorHealth();
 		await pollPresenceMonitor();
+		//	notices are sent in the background
+		await new Promise((resolve) => setImmediate(resolve));
 	}
 
 	//	polls every 15 seconds, as production does
@@ -219,18 +231,23 @@ describe('presence monitor', () => {
 		}
 	});
 
-	it('republishes presence after Discord starts a new session', async () => {
-		start();
-		await poll();
-		setPresence.mockClear();
-		fakeClient.emit('shardReady', 0, undefined);
-		expect(presence()).toBe(BOTH);
+	it.each(['shardReady', 'shardResume'] as const)(
+		'republishes presence on %s',
+		async (event) => {
+			const emit = () =>
+				(fakeClient as unknown as EventEmitter).emit(event, 0);
+			start();
+			await poll();
+			setPresence.mockClear();
+			emit();
+			expect(presence()).toBe(BOTH);
 
-		stopPresenceMonitor();
-		setPresence.mockClear();
-		fakeClient.emit('shardReady', 0, undefined);
-		expect(setPresence).not.toHaveBeenCalled();
-	});
+			stopPresenceMonitor();
+			setPresence.mockClear();
+			emit();
+			expect(setPresence).not.toHaveBeenCalled();
+		},
+	);
 
 	it('retries an alert that Discord did not accept', async () => {
 		start();
@@ -242,6 +259,30 @@ describe('presence monitor', () => {
 
 		await pollFor(60);
 		expect(send).toHaveBeenCalledTimes(2);
+	});
+
+	it('waits for a slow alert instead of sending it twice', async () => {
+		let deliver = () => undefined as void;
+		send.mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					deliver = resolve;
+				}),
+		);
+		start();
+		await poll();
+		greenHealth = { paused: 'death' };
+		await pollFor(300);
+		expect(presence()).toBe(GREEN_DOWN);
+		expect(send).toHaveBeenCalledTimes(1);
+
+		deliver();
+		await pollFor(60);
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(sent()[0]).toMatchObject({
+			nonce: expect.stringMatching(/^\d+$/),
+			enforceNonce: true,
+		});
 	});
 
 	it('reports a steady outage while the other server flaps', async () => {
@@ -392,6 +433,18 @@ describe('presence monitor', () => {
 		expect(presence()).toBe(BOTH);
 	});
 
+	it('does not wait for a line that log rotation removed', async () => {
+		start();
+		registerLogReader('GREEN', logPath('GREEN'));
+		await poll();
+		appendFileSync(logPath('GREEN'), 'rotated away before it was read\n');
+		await pollFor(15);
+		writeFileSync(logPath('GREEN'), '');
+		await pollFor(300);
+		expect(presence()).toBe(BOTH);
+		expect(send).not.toHaveBeenCalled();
+	});
+
 	it('takes a server offline when its log file disappears', async () => {
 		start();
 		registerLogReader('GREEN', logPath('GREEN'));
@@ -405,12 +458,12 @@ describe('presence monitor', () => {
 	it('takes a server offline after repeated posting failures', async () => {
 		start();
 		await poll();
-		recordStreamPost('GREEN', 'classic', false);
-		recordStreamPost('GREEN', 'classic', false);
+		recordStreamPost('GREEN', 'classic', false, nowMs);
+		recordStreamPost('GREEN', 'classic', false, nowMs);
 		await pollFor(60);
 		expect(presence()).toBe(BOTH);
 
-		recordStreamPost('GREEN', 'classic', false);
+		recordStreamPost('GREEN', 'classic', false, nowMs);
 		await pollFor(60);
 		expect(presence()).toBe(GREEN_DOWN);
 		expect(notices()[0].content).toContain(
@@ -418,6 +471,24 @@ describe('presence monitor', () => {
 		);
 
 		recordStreamPost('GREEN', 'classic', true);
+		await pollFor(60);
+		expect(presence()).toBe(BOTH);
+	});
+
+	it('recovers from posting failures without needing an auction', async () => {
+		start();
+		await poll();
+		const fail = () => recordStreamPost('GREEN', 'classic', false, nowMs);
+		for (let index = 0; index < 3; index += 1) fail();
+		await pollFor(60);
+		expect(presence()).toBe(GREEN_DOWN);
+
+		await pollFor(300);
+		expect(presence()).toBe(BOTH);
+		expect(notices()).toHaveLength(2);
+		expect(notices()[1].content).toContain('recovered');
+
+		fail();
 		await pollFor(60);
 		expect(presence()).toBe(BOTH);
 	});
