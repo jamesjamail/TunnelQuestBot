@@ -42,6 +42,10 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Record the image build date
+        id: built
+        run: echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       # Release pushes an untagged digest; other callers load the build locally.
       # Neither path builds again after smoke testing.
       - uses: docker/build-push-action@v7
@@ -51,7 +55,9 @@ jobs:
           platforms: linux/amd64
           load: ${{ !inputs.publish }}
           tags: ${{ !inputs.publish && 'tunnelquestbot:smoke' || '' }}
-          build-args: TUNNELQUESTBOT_VERSION=${{ inputs.publish && inputs.version || 'dev' }}
+          build-args: |
+            TUNNELQUESTBOT_VERSION=${{ inputs.publish && inputs.version || 'dev' }}
+            TUNNELQUESTBOT_BUILD_DATE=${{ steps.built.outputs.date }}
           outputs: ${{ inputs.publish && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_NAME) || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -65,8 +65,13 @@ RUN chmod +x /app/docker-entrypoint.sh
 # Declared in this stage because ARG does not cross FROM. Release builds pass
 # the semver with no leading v. npm start overwrites npm_package_* from
 # package.json, so /version reads TUNNELQUESTBOT_VERSION instead.
+# TUNNELQUESTBOT_BUILD_DATE is the UTC Docker build time, stamped by CI or
+# `npm run compose`. Plain compose builds leave it empty.
 ARG TUNNELQUESTBOT_VERSION=dev
+ARG TUNNELQUESTBOT_BUILD_DATE=
 ENV TUNNELQUESTBOT_VERSION=${TUNNELQUESTBOT_VERSION}
+ENV TUNNELQUESTBOT_BUILD_DATE=${TUNNELQUESTBOT_BUILD_DATE}
 LABEL org.opencontainers.image.version=${TUNNELQUESTBOT_VERSION}
+LABEL org.opencontainers.image.created=${TUNNELQUESTBOT_BUILD_DATE}
 
 CMD ["/app/docker-entrypoint.sh"]

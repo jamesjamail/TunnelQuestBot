@@ -23,3 +23,24 @@ export function tunnelQuestVersion(baked: string | undefined): string {
 	if (baked) return baked;
 	return localDevVersion();
 }
+
+const BUILD_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+
+// Release and CI images bake the UTC Docker build time. Host runs and plain
+// compose builds leave it empty, so /version still reports only the version.
+export function tunnelQuestBuildDate(
+	baked: string | undefined,
+): string | undefined {
+	if (baked && BUILD_DATE.test(baked)) return baked;
+	return undefined;
+}
+
+export function versionReply(
+	bakedVersion: string | undefined,
+	bakedBuildDate: string | undefined,
+): string {
+	const version = tunnelQuestVersion(bakedVersion);
+	const built = tunnelQuestBuildDate(bakedBuildDate);
+	if (!built) return `TunnelQuestBot version: ${version}`;
+	return `TunnelQuestBot version: ${version} (built ${built})`;
+}
